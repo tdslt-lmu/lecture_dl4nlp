@@ -1,0 +1,1830 @@
+% ==============================================================================
+% Deep Learning for NLP II -- Advanced LLM Inference (DRAFT)
+%
+% Parts: (1) prefill and decode, naive decoding
+%        (2) KV cache, memory cost, compression (MQA, GQA, MLA, windows,
+%            eviction, quantization), serving extensions (continuous batching,
+%            PagedAttention)
+%        (3) speculative decoding (BPD, speculative decoding/sampling, draft
+%            trees, Medusa, outlook)
+%
+% Paper screenshots (shown as dashed placeholders until the file exists):
+%   figure/gqa-tradeoff.png          Ainslie et al. (2023), Fig. 3
+%   figure/mla-comparison.png        DeepSeek-AI (2024), DeepSeek-V2, Fig. 3
+%   figure/attention-sinks.png       Xiao et al. (2024), StreamingLLM, Fig. 2
+%   figure/speculative-example.png   Leviathan et al. (2023), Fig. 1
+% Optional alternatives are marked "Alternative PAPER FIGURE" in comments.
+% Frames marked "EXTENSION" can be cut if time is short.
+% Bibliography: refs-inference.bib
+% ==============================================================================
+
+\documentclass[11pt,compress,t,notes=noshow, xcolor=table]{beamer}
+
+\input{../../style/preamble_new}
+\usepackage{tcolorbox}
+\usepackage{dsfont}
+\usepackage{tikz}
+\usetikzlibrary{decorations.pathreplacing}
+
+
+% Run bibliography entries together instead of breaking after each block
+\setbeamertemplate{bibliography entry title}{}
+\setbeamertemplate{bibliography entry location}{}
+\setbeamertemplate{bibliography entry note}{}
+
+% Numbered labels [1], [2] instead of the little paper icon
+\setbeamertemplate{bibliography item}{\insertbiblabel}
+
+% ToC
+\AtBeginSection[]{
+	\begin{frame}[noframenumbering, plain]
+	\frametitle{Outline}
+	\setcounter{tocdepth}{1}
+	\tableofcontents[currentsection]
+\end{frame}
+}
+
+
+% ==============================================================================
+% Helpers (\paperfigure, \attnmask, \good, \bad as in the SSM lecture)
+% ==============================================================================
+
+% Paper screenshots: falls back to a dashed placeholder box until the file
+% exists in figure/. Usage: \paperfigure[height]{width}{file}{description}
+\newcommand{\paperfigure}[4][0.3\textheight]{%
+  \IfFileExists{#3}{\includegraphics[width=#2]{#3}}{%
+    \tikz\node[draw=gray!60, dashed, fill=gray!6, rounded corners=2pt,
+               minimum width=#2, minimum height=#1, text width=0.9*#2,
+               align=center, font=\scriptsize, text=gray!70!black]
+      {\textbf{PAPER FIGURE}\\[2pt] #4\\[2pt] \texttt{\detokenize{#3}}};}}
+
+% Attention masks: one cell per (query \qq, key \kk) pair, queries top to
+% bottom. The last argument is a pgfmath expression in \qq and \kk returning
+% a color code: 0 = not computed, 1 = teal, 2 = violet, 3 = orange.
+% Usage: \attnmask{x offset}{n}{cell size}{expression}
+\newcommand{\attnmask}[4]{%
+  \foreach \qq in {1,...,#2}{
+    \foreach \kk in {1,...,#2}{
+      \pgfmathtruncatemacro{\mcode}{#4}
+      \ifcase\mcode \def\mcol{gray!8}\or \def\mcol{teal!50}\or \def\mcol{violet!45}\or \def\mcol{orange!55}\fi
+      \filldraw[fill=\mcol, draw=white, line width=0.3pt]
+        ({#1 + (\kk - 1) * #3}, {(#2 - \qq) * #3}) rectangle ++(#3, #3);
+    }
+  }
+}
+
+% Bar inside a table cell, proportional to #1 (e.g., KB per token)
+\newlength{\kvunit}\setlength{\kvunit}{0.03mm}
+\newcommand{\kvbar}[1]{\textcolor{orange!55}{\rule{#1\kvunit}{1.4ex}}}
+
+% Good / bad entries in comparison tables
+\newcommand{\good}[1]{\textcolor{teal!60!black}{#1}}
+\newcommand{\bad}[1]{\textcolor{red!70!black}{#1}}
+
+% Tokens in TikZ figures
+\tikzset{
+  tk/.style={draw=black!30, rounded corners=1.5pt, minimum height=4.4mm, inner sep=1.5pt,
+             font=\scriptsize, text height=1.5ex, text depth=0.3ex, fill=white},
+  tk prompt/.style={tk, fill=gray!15},
+  tk new/.style={tk, fill=teal!35},
+  tk draft/.style={tk, fill=violet!25},
+  tk acc/.style={tk, fill=teal!40},
+  tk rej/.style={tk, fill=red!15, draw=red!60, text=red!60!black},
+  tk corr/.style={tk, fill=orange!45},
+  tk off/.style={tk, fill=gray!6, draw=gray!30, text=gray!60},
+  % method boxes (compression overview)
+  meth/.style={draw, rounded corners=2pt, fill=#1, align=center, inner sep=2pt,
+               text width=1.8cm, minimum height=8mm},
+}
+
+% Panel for MHA / GQA / MQA: 8 query heads (teal) sharing #2 key-value heads
+% (orange = K, violet = V). Usage: \headspanel{x offset}{#KV heads}{title}{note}
+\newcommand{\headspanel}[4]{%
+  \begin{scope}[xshift=#1 cm]
+    \pgfmathtruncatemacro{\gs}{8 / #2}
+    \foreach \i in {1,...,8}{
+      \pgfmathtruncatemacro{\g}{ceil(\i / \gs)}
+      \pgfmathsetmacro{\qx}{(\i - 1) * 0.3}
+      \pgfmathsetmacro{\kx}{((\g - 1) * \gs + (\gs - 1) / 2) * 0.3}
+      \draw[gray!60] ({\qx + 0.11}, 0.95) -- ({\kx + 0.11}, 0.5);
+      \filldraw[fill=teal!45, draw=white] (\qx, 0.95) rectangle ++(0.22, 0.4);
+    }
+    \foreach \g in {1,...,#2}{
+      \pgfmathsetmacro{\kx}{((\g - 1) * \gs + (\gs - 1) / 2) * 0.3}
+      \filldraw[fill=orange!50, draw=white] (\kx, 0.25) rectangle ++(0.22, 0.25);
+      \filldraw[fill=violet!40, draw=white] (\kx, 0) rectangle ++(0.22, 0.25);
+    }
+    \node[anchor=south] at (1.16, 1.38) {\textbf{#3}};
+    \node[anchor=north, align=center] at (1.16, -0.05) {#4};
+  \end{scope}
+}
+
+% Idealized decode throughput (tokens/s) vs. batch size on one H100
+% (3.35 TB/s), every sequence at 4K tokens, time per step = bytes read / bandwidth.
+% #1 = 1: Llama 2 7B (MHA) only; #1 = 2: also Llama 3 8B (GQA)
+\newcommand{\throughputplot}[1]{%
+\begin{tikzpicture}[font=\scriptsize]
+  \def\xs{0.062} \def\ys{0.00052}
+  \draw[->, >=stealth] (0, 0) -- ({132 * \xs}, 0) node[right] {batch size $b$};
+  \draw[->, >=stealth] (0, 0) -- (0, {5600 * \ys}) node[above] {tokens/s};
+  \foreach \v in {0, 32, 64, 96, 128}{
+    \draw ({\v * \xs}, 0) -- ({\v * \xs}, -0.06) node[below] {\v};
+  }
+  \foreach \v/\l in {1000/1k, 2000/2k, 3000/3k, 4000/4k, 5000/5k}{
+    \draw (0, {\v * \ys}) -- (-0.06, {\v * \ys}) node[left] {\l};
+  }
+  % Llama 2 7B: 13.48 GB weights + 2.147 GB per sequence; 80 GB full at b = 30
+  \draw[orange!80!black, very thick, domain=1:30, samples=40]
+    plot ({\x * \xs}, {\ys * \x * 3350 / (13.48 + 2.147 * \x)});
+  \fill[orange!80!black] ({30 * \xs}, {\ys * 1290}) circle (1.8pt);
+  \draw[orange!80!black, dashed] (0, {\ys * 1560}) -- ({128 * \xs}, {\ys * 1560}) node[right, align=left, font=\tiny] {limit from\\ cache reads};
+  \node[anchor=north west, orange!80!black, align=left] at ({31 * \xs}, {\ys * 1290}) {Llama 2 7B (MHA): memory full};
+  \ifnum#1=2
+    % Llama 3 8B: 16.06 GB weights + 0.537 GB per sequence; 80 GB full at b = 119
+    \draw[teal!70!black, very thick, domain=1:119, samples=60]
+      plot ({\x * \xs}, {\ys * \x * 3350 / (16.06 + 0.537 * \x)});
+    \fill[teal!70!black] ({119 * \xs}, {\ys * 4986}) circle (1.8pt);
+    \node[anchor=south east, teal!60!black, align=right] at ({119 * \xs}, {\ys * 4986 + 0.05}) {Llama 3 8B (GQA)\\memory full};
+  \fi
+\end{tikzpicture}%
+}
+
+
+\title{Deep Learning for NLP II}
+
+\begin{document}
+
+\titlemeta{
+Advanced LLM Inference
+}{}{
+figure/speculative_decoding.png
+}{
+\item Prefill and decode
+\item KV cache
+\item Speculative decoding
+}
+
+% ------------------------------------------------------------------------------
+
+
+
+\begin{frame}{Outline}
+\tableofcontents
+\end{frame}
+
+
+% ==============================================================================
+\section{Prefill and Decode}
+% ==============================================================================
+
+
+\begin{frame}{Recap: Autoregressive Language Models}
+
+\vfill
+
+\begin{itemize}
+  \item A language model (LM) factorizes the probability of a sequence: \[p(x_1, \ldots, x_n) = \prod_{t=1}^{n} p(x_t \mid \vec x_{<t}) \]
+  \item One forward pass gives the next-token distribution for \textbf{every} prefix in the sequence: $p(\cdot \mid \vec x_{\le 1}), \ldots, p(\cdot \mid \vec x_{\le n})$
+  \item Causal mask: position $t$ never sees later tokens
+\end{itemize}
+
+\medskip
+
+\begin{center}
+\begin{tikzpicture}[font=\scriptsize]
+  \def\dx{1.3}
+  \foreach \w [count=\i] in {\texttt{<bos>}, The, cat, sat, on, the}{
+    \node[tk prompt, minimum width=9mm] (in\i) at ({\i * \dx}, 0) {\w};
+  }
+  \foreach \w [count=\i] in {The, cat, sat, on, the, mat}{
+    \node[tk, minimum width=9mm, fill=teal!25] (out\i) at ({\i * \dx}, 2.1) {\w};
+  }
+  \node[draw, rounded corners=3pt, fill=violet!15, minimum width=7.9cm, minimum height=6mm]
+    (tf) at ({3.5 * \dx}, 0.72) {decoder-only transformer (causal mask)};
+  \foreach \i in {1,...,6}{
+    \draw[->, >=stealth, gray] (in\i) -- (in\i |- tf.south);
+    \foreach \b/\h in {0/0.12, 1/0.30, 2/0.08, 3/0.18}{
+      \fill[gray!50] ({\i * \dx - 0.22 + \b * 0.12}, 1.25) rectangle ++(0.09, \h);
+    }
+    \draw[->, >=stealth, gray] (in\i |- tf.north) -- ({\i * \dx}, 1.22);
+    \draw[->, >=stealth, gray] ({\i * \dx}, 1.6) -- (out\i.south);
+  }
+  \draw[decorate, decoration={brace, amplitude=4pt}] ({\dx - 0.45}, 2.4) -- ({6 * \dx + 0.45}, 2.4)
+    node[midway, above=5pt] {one forward pass $\rightarrow$ prediction for every prefix};
+  \node[anchor=east] at ({0.6 * \dx}, 0) {input};
+  \node[anchor=east] at ({0.6 * \dx}, 1.38) {$p(\cdot \mid \vec x_{\le t})$};
+  \node[anchor=east] at ({0.6 * \dx}, 2.1) {target};
+\end{tikzpicture}
+\end{center}
+
+\vfill
+
+\end{frame}
+
+% ------------------------------------------------------------------------------
+
+\begin{frame}{Recap: Choosing the Next Token}
+
+\vfill
+
+\begin{itemize}
+  \item \textbf{Greedy}: take the most likely token, $\hat x = \arg\max_v p(v \mid \vec x_{\le t})$
+  \item \textbf{Sampling} with temperature $\tau$ and logits $z_v$: $p(v) \propto \exp(z_v / \tau)$
+  \item \textbf{Top-$k$}: sample only among the $k$ most likely tokens 
+  \item \textbf{Top-$p$}: sample only among the smallest set with mass $\ge p$
+  \item All of them only need the distribution at the \textbf{last} position
+\end{itemize}
+
+
+\vfill
+
+\end{frame}
+
+% ------------------------------------------------------------------------------
+
+\begin{frame}{Two Phases: Prefill and Decode}
+
+\vfill
+
+\begin{itemize}
+  \item \textbf{Prefill}: the prompt is known in full, so we can process all prompt tokens in parallel (as in training) $\rightarrow$ first new token
+  \item \textbf{Decode}: each new token is the input for the next step $\rightarrow$ one token at a time (strictly sequential)
+  \item Two latency metrics: 
+  \begin{itemize}
+  \item \textbf{Time to first token} (TTFT), set by prefill
+  \item \textbf{Time per output token} (TPOT), set by decode
+    \end{itemize}
+
+\end{itemize}
+
+\medskip
+\medskip
+
+\begin{center}
+\begin{tikzpicture}[font=\scriptsize]
+  % prefill: the whole prompt in one pass
+  \fill[violet!30, rounded corners=1.5pt] (0, 0) rectangle (3.6, 0.55);
+  \node at (1.8, 0.275) {prefill};
+  \foreach \w/\x in {The/0.33, cat/0.99, sat/1.65, on/2.25, the/2.85}{
+    \node[tk prompt] at (\x, 0.95) {\w};
+  }
+  \node[tk new] at (3.6, 0.95) {mat};
+  % decode: one pass per generated token
+  \foreach \w [count=\i] in {., It, was, very, warm}{
+    \pgfmathsetmacro{\x}{3.7 + (\i - 1) * 0.95}
+    \fill[teal!30, rounded corners=1.5pt] (\x, 0) rectangle ++(0.88, 0.55);
+    \node at ({\x + 0.44}, 0.275) {decode};
+    \node[tk new] at ({\x + 0.88}, 0.95) {\w};
+  }
+  \node[anchor=south, gray] at (1.6, 1.2) {prompt};
+  \node[anchor=south, gray] at (6.0, 1.2) {generated tokens};
+  \draw[->, >=stealth, gray] (-0.1, -0.12) -- (8.5, -0.12) node[right] {time};
+  \draw[decorate, decoration={brace, amplitude=4pt, mirror}] (0, -0.25) -- (3.6, -0.25) node[midway, below=5pt] {TTFT};
+  \draw[decorate, decoration={brace, amplitude=4pt, mirror}] (4.65, -0.25) -- (5.53, -0.25) node[midway, below=5pt] {TPOT};
+\end{tikzpicture}
+\end{center}
+
+\vfill
+
+\end{frame}
+
+% ------------------------------------------------------------------------------
+
+\begin{frame}{Naive Decoding}
+
+\vfill
+
+\begin{itemize}
+  \item Simplest implementation: append the new token and run the entire sequence through the transformer again
+  \item With a prompt of $n_p$ tokens, step $t$ processes all $n_p + t - 1$ tokens, but only the output at the last position is used
+\end{itemize}
+
+\medskip
+\medskip
+\medskip
+\medskip
+
+
+\begin{center}
+\begin{tikzpicture}[font=\tiny, c/.style={draw=white, minimum width=5.6mm, minimum height=4.2mm, inner sep=0pt}]
+  \def\dx{0.6} \def\dy{0.55}
+  % pseudocode, left of the staircase (move the x coordinate to change the gap)
+  \node[anchor=east, align=left, font=\scriptsize\ttfamily, inner sep=0pt] at (-0.75, -0.95) {%
+    x = prompt\\
+    while True:\\
+    \quad logits = model(x) {\color{gray}\# whole x}\\
+    \quad y = choose(logits[-1])\\
+    \quad x = x + [y]\\
+    \quad if y == EOS: break};
+  \foreach \t/\n/\nxt in {1/3/on, 2/4/the, 3/5/mat, 4/6/.}{
+    \pgfmathsetmacro{\y}{-(\t - 1) * \dy}
+    \foreach \w [count=\i] in {The, cat, sat, on, the, mat}{
+      \ifnum\i>\n\else
+        \pgfmathtruncatemacro{\isnew}{(\t == 1) || (\i == \n)}
+        \ifnum\isnew=1 \def\c{teal!40} \else \def\c{gray!25} \fi
+        \node[c, fill=\c] at ({\i * \dx}, \y) {\w};
+      \fi
+    }
+    \node[anchor=east, gray] at (0.3, \y) {step \t};
+    \draw[->, >=stealth, orange!80!black] ({\n * \dx + 0.3}, \y) -- ({6 * \dx + 0.4}, \y) node[right, text=black, font=\scriptsize] {\nxt};
+  }
+  \fill[gray!25] (0.35, -2.25) rectangle ++(0.25, 0.18); \node[anchor=west] at (0.62, -2.16) {recomputed};
+  \fill[teal!40] (1.95, -2.25) rectangle ++(0.25, 0.18); \node[anchor=west] at (2.22, -2.16) {new};
+\end{tikzpicture}
+\end{center}
+
+\vfill
+
+\end{frame}
+
+% ------------------------------------------------------------------------------
+
+\begin{frame}{Limitations of Naive Decoding}
+
+\vfill
+
+\begin{itemize}
+  \item Causal mask: the hidden states at positions $1, \ldots, t$ never depend on later tokens
+  \item So in every layer, they are \textbf{identical} to those of the previous step
+  \item Naive decoding recomputes them anyway, although only the last position is new
+\end{itemize}
+
+\medskip
+\medskip
+\medskip
+
+\begin{center}
+\begin{tikzpicture}[font=\scriptsize, nd/.style={circle, draw, inner sep=0pt, minimum size=3.2mm}]
+  \def\dx{0.5} \def\dy{0.5}
+  % ---- step t: 5 positions ---------------------------------------------------------
+  \foreach \l in {0,...,3}{
+    \foreach \p in {1,...,5}{
+      \node[nd, fill=teal!35] (a\l-\p) at ({\p * \dx}, {\l * \dy}) {};
+    }
+  }
+  \foreach \l/\lab in {0/input, 1/layer 1, 2/layer 2, 3/layer 3}{
+    \node[anchor=east, gray] at (0.25, {\l * \dy}) {\lab};
+  }
+  % ---- step t+1: 6 positions, first 5 identical ---------------------------------------
+  \begin{scope}[xshift=4.2cm]
+    \foreach \l in {1,...,3}{
+      \pgfmathtruncatemacro{\pl}{\l - 1}
+      \foreach \p in {1,...,6}{
+        \draw[gray!60] ({\p * \dx}, {\pl * \dy}) -- ({6 * \dx}, {\l * \dy});
+      }
+    }
+    \foreach \l in {0,...,3}{
+      \foreach \p in {1,...,5}{
+        \node[nd, fill=gray!20, draw=gray!60] at ({\p * \dx}, {\l * \dy}) {};
+      }
+      \node[nd, fill=orange!50] at ({6 * \dx}, {\l * \dy}) {};
+    }
+    \draw[decorate, decoration={brace, amplitude=4pt, mirror}] ({\dx - 0.12}, -0.25) -- ({5 * \dx + 0.12}, -0.25)
+      node[midway, below=5pt] {identical to step $t$};
+    \node[anchor=north, orange!80!black] at ({6 * \dx}, -0.3) {new};
+    \node[anchor=south] at ({3.5 * \dx}, {3 * \dy + 0.2}) {step $t + 1$};
+  \end{scope}
+  \node[anchor=south] at ({3 * \dx}, {3 * \dy + 0.2}) {step $t$};
+\end{tikzpicture}
+\end{center}
+
+\vfill
+
+\end{frame}
+
+% ------------------------------------------------------------------------------
+
+\begin{frame}{Cost of Naive Decoding}
+
+\vfill
+
+\begin{itemize}
+  \item Generating $m$ tokens after a prompt of $n_p$ tokens processes
+        $\sum_{t=1}^{m} (n_p + t - 1) \approx m\, n_p + m^2 / 2$ token positions
+  \item Example: $n_p = 6$, $m = 10$ $\rightarrow$ 105 positions instead of 15
+  \item Attention in each step is quadratic in the length $\rightarrow$ cubic in total
+\end{itemize}
+
+\medskip
+\medskip
+
+\begin{center}
+\begin{tikzpicture}[font=\scriptsize]
+  \def\cs{0.26} \def\np{6} \def\m{10}
+  % one row per decode step t, one cell per position processed in that step
+  \foreach \t in {1,...,\m}{
+    \pgfmathtruncatemacro{\n}{\np + \t - 1}
+    \foreach \i in {1,...,\n}{
+      \pgfmathtruncatemacro{\isnew}{(\t == 1) || (\i == \n)}
+      \ifnum\isnew=1 \def\c{teal!45} \else \def\c{gray!25} \fi
+      \filldraw[fill=\c, draw=white, line width=0.4pt] ({(\i - 1) * \cs}, {-\t * \cs}) rectangle ++(\cs, \cs);
+    }
+  }
+  % axes
+  \draw[->, >=stealth, gray] (-0.15, 0) -- (-0.15, {-(\m + 0.3) * \cs}) node[below] {step $t$};
+  \draw[decorate, decoration={brace, amplitude=4pt}] (0, 0.08) -- ({\np * \cs}, 0.08)
+    node[midway, above=4pt] {prompt};
+  \draw[decorate, decoration={brace, amplitude=4pt}] ({\np * \cs}, 0.08) -- ({(\np + \m - 1) * \cs}, 0.08)
+    node[midway, above=4pt] {generated tokens};
+  % counts
+  \fill[gray!25] (4.6, -0.75) rectangle ++(0.3, 0.2); \node[anchor=west] at (4.95, -0.65) {recomputed: 90};
+  \fill[teal!45] (4.6, -1.15) rectangle ++(0.3, 0.2); \node[anchor=west] at (4.95, -1.05) {new: 15};
+  \node[anchor=west, align=left] at (4.6, -1.75) {naive total: 105};
+  \node[anchor=west, gray] at (4.6, -0.2) {$n_p = 6$, $m = 10$};
+\end{tikzpicture}
+\end{center}
+
+\vfill
+
+\end{frame}
+
+
+\begin{frame}
+\vfill
+\medskip
+\medskip
+\centering\LARGE\bfseries Can we keep what we computed in earlier steps instead of recomputing it?
+\vfill
+\end{frame}
+
+% ==============================================================================
+\section{The KV Cache}
+% ==============================================================================
+
+
+\begin{frame}{Recap: Causal Self-Attention}
+
+\vfill
+
+\begin{itemize}
+  \item Each position $j$ computes a query, a key, and a value: \[ \vec q_j = \vec x_j \vec W^Q, \quad \vec k_j = \vec x_j \vec W^K, \quad \vec v_j = \vec x_j \vec W^V \]
+  \item Output: $\vec o_j = \sum_{j' \le j} \alpha_{j,j'}\, \vec v_{j'}$, \; with $\alpha_{j,j'} = \mathrm{softmax}_{j'}\big(\vec q_j \vec k_{j'}^\top / \sqrt{d_h}\big)$
+  \item $h$ heads per layer, each with its own projections and head dimension $d_h = d_{model} / h$
+\end{itemize}
+
+\medskip
+\medskip
+
+\begin{center}
+\begin{tikzpicture}[font=\scriptsize]
+  \def\cs{0.4}
+  \attnmask{0}{6}{\cs}{(\kk > \qq) ? 0 : ((\qq == 6) ? 3 : 1)}
+  \foreach \i in {1,...,6}{
+    \node[anchor=south] at ({(\i - 0.5) * \cs}, {6 * \cs}) {$\vec k_{\i}$};
+    \node[anchor=east] at (0, {(6.5 - \i) * \cs}) {$\vec q_{\i}$};
+  }
+  \node[anchor=west, align=left] (lab) at ({6 * \cs + 0.6}, {1.2 * \cs}) {row $j$: query $\vec q_j$ against the keys $\vec k_1, \ldots, \vec k_j$,\\ the weights $\alpha_{j,1}, \ldots, \alpha_{j,j}$ then mix $\vec v_1, \ldots, \vec v_j$};
+  \draw[->, >=stealth, orange!80!black] (lab.west) -- ({6 * \cs + 0.05}, {0.5 * \cs});
+\end{tikzpicture}
+\end{center}
+
+\vfill
+
+\end{frame}
+
+% ------------------------------------------------------------------------------
+
+\begin{frame}{What Does the New Token Need?}
+
+\vfill
+
+\begin{itemize}
+  \item The new token at position $n$ needs its own query $\vec q_n$, plus the keys and values of all positions $\le n$
+  \item $\vec k_j$ and $\vec v_j$ for $j < n$ do not change from step to step, so we can compute them once and then reuse
+  \item Old queries are never needed again
+\end{itemize}
+
+\medskip
+\medskip
+
+\begin{center}
+\begin{tikzpicture}[font=\scriptsize]
+  \def\cs{0.24}
+  % naive: the whole triangle is recomputed in every step
+  \attnmask{0}{8}{\cs}{(\kk <= \qq) ? 1 : 0}
+  \node[anchor=south] at ({4 * \cs}, {8 * \cs + 0.05}) {keys};
+  \node[anchor=south, rotate=90] at (-0.02, {4 * \cs}) {queries};
+  \node[anchor=north, align=center] at ({4 * \cs}, -0.08) {\textbf{naive}: recompute all\\ $n (n + 1) / 2$ scores per step};
+  % with cache: only the last row is new
+  \begin{scope}[xshift=4.2cm]
+    \foreach \qq in {1,...,8}{
+      \foreach \kk in {1,...,8}{
+        \ifnum\kk>\qq \def\mcol{gray!8}
+        \else\ifnum\qq=8 \def\mcol{orange!55}
+        \else \def\mcol{gray!30}\fi\fi
+        \filldraw[fill=\mcol, draw=white, line width=0.3pt] ({(\kk - 1) * \cs}, {(8 - \qq) * \cs}) rectangle ++(\cs, \cs);
+      }
+    }
+    \node[anchor=south] at ({4 * \cs}, {8 * \cs + 0.05}) {keys};
+    \draw[decorate, decoration={brace, amplitude=3pt}, gray] ({8 * \cs + 0.08}, {8 * \cs}) -- ({8 * \cs + 0.08}, {\cs})
+      node[midway, right=4pt, align=left] {computed in\\ earlier steps};
+    \draw[<-, >=stealth, orange!80!black] ({8 * \cs + 0.05}, {0.5 * \cs}) -- ++(0.35, 0) node[right] {this step};
+    \node[anchor=north, align=center] at ({4 * \cs}, -0.08) {\textbf{with cache}: only the last\\ row, $n$ scores per step};
+  \end{scope}
+\end{tikzpicture}
+\end{center}
+\vfill
+
+\end{frame}
+
+% ------------------------------------------------------------------------------
+
+\begin{frame}{The KV Cache}
+
+\vfill
+
+\begin{itemize}
+  \item Idea: store $\vec k_j$ and $\vec v_j$ of every position, every layer, and every head
+  \item Decode step: compute $\vec q_n, \vec k_n, \vec v_n$ for the new token only, append $\vec k_n, \vec v_n$ to the cache, attend over the whole cache
+  \item All other sub-layers (FFN, norms, projections) act per position
+\end{itemize}
+
+\medskip
+\medskip
+
+\begin{center}
+\begin{tikzpicture}[
+    font=\scriptsize,
+    cell/.style={draw=white, minimum width=3.6mm, minimum height=3.6mm, inner sep=0pt},
+    vecn/.style={draw, rounded corners=1.5pt, fill=orange!45, inner sep=2pt},
+    flow/.style={->, >=stealth, thick},
+  ]
+  \def\cw{0.38}
+  % caches: 7 cached entries + the new one
+  \foreach \row/\y/\c/\name in {K/0.35/violet!40/{$\vec K$ cache}, V/-0.5/teal!40/{$\vec V$ cache}}{
+    \foreach \i in {1,...,7}{
+      \node[cell, fill=\c] (\row\i) at ({(\i - 1) * \cw}, \y) {};
+    }
+    \node[cell, fill=orange!55] (\row8) at ({7 * \cw}, \y) {};
+    \node[anchor=east] at (-0.3, \y) {\name};
+  }
+  % attention weights of the new query over the cache
+  \foreach \i/\h in {1/0.22, 2/0.06, 3/0.10, 4/0.04, 5/0.15, 6/0.05, 7/0.12, 8/0.26}{
+    \fill[gray!55] ({(\i - 1) * \cw - 0.13}, 0.7) rectangle ++(0.26, {1.5 * \h});
+  }
+  \node[anchor=east] at (-0.3, 0.85) {weights $\alpha_{n,j}$};
+  % the new token
+  \node[vecn] (q) at (4.1, 1.05) {$\vec q_n$};
+  \node[vecn] (k) at (4.1, 0.35) {$\vec k_n$};
+  \node[vecn] (v) at (4.1, -0.5) {$\vec v_n$};
+  \node[draw, rounded corners=2pt, fill=orange!25, minimum height=5mm] (x) at (5.5, 0.35) {$\vec x_n$};
+  \draw[flow, gray] (x.west) -- (q.east);
+  \draw[flow, gray] (x.west) -- (k.east);
+  \draw[flow, gray] (x.west) -- (v.east);
+  \draw[flow, orange!80!black] (k.west) -- (K8.east);
+  \draw[flow, orange!80!black] (v.west) -- (V8.east);
+  \node[orange!80!black] at (3.4, -0.07) {append};
+  \draw[flow, gray] (q.west) -- node[above, pos=0.4] {$\vec q_n \vec K^\top$} ({7 * \cw + 0.25}, 1.05);
+  % output
+  \node[draw, rounded corners=2pt, fill=gray!15, minimum height=5mm] (o) at ({3.5 * \cw}, -1.35) {$\vec o_n = \sum_j \alpha_{n,j}\, \vec v_j$};
+  \draw[flow, gray] ({3.5 * \cw}, -0.72) -- (o);
+\end{tikzpicture}
+\end{center}
+
+\vfill
+
+\end{frame}
+
+% ------------------------------------------------------------------------------
+
+\begin{frame}{Prefill and Decode With a KV Cache}
+
+\vfill
+
+\begin{itemize}
+\item \textbf{Prefill}: one parallel pass over the prompt stores the keys and values of all $n_p$ tokens, in every layer and for every head
+  \item \textbf{Decode}: one pass over a single token per step, reading the cache and appending the new token's key and value
+\end{itemize}
+
+\medskip
+
+\begin{center}
+\begin{tikzpicture}[font=\scriptsize]
+  \fill[violet!30, rounded corners=1.5pt] (0, 0.5) rectangle (2.0, 0.95);
+  \node at (1.0, 0.725) {prefill};
+  \foreach \i in {1,...,5}{
+    \pgfmathsetmacro{\x}{2.1 + (\i - 1) * 0.75}
+    \fill[teal!30, rounded corners=1.5pt] (\x, 0.5) rectangle ++(0.65, 0.45);
+    \node at ({\x + 0.325}, 0.725) {dec.};
+  }
+  % cache content after each pass (one cell per token)
+  \foreach \i in {0,...,5}{
+    \pgfmathsetmacro{\x}{(\i == 0) ? 0 : 2.1 + (\i - 1) * 0.75}
+    \pgfmathtruncatemacro{\n}{4 + \i}
+    \foreach \c in {1,...,\n}{
+      \pgfmathtruncatemacro{\isnew}{(\c == \n) && (\i > 0)}
+      \ifnum\isnew=1 \def\col{orange!55} \else \def\col{violet!40} \fi
+      \filldraw[fill=\col, draw=white, line width=0.3pt] ({\x + (\c - 1) * 0.072}, 0) rectangle ++(0.072, 0.3);
+    }
+  }
+  \node[anchor=east] at (-0.1, 0.725) {passes};
+  \node[anchor=east] at (-0.1, 0.15) {KV cache};
+\end{tikzpicture}
+\end{center}
+
+\medskip
+
+\begin{center}
+\small
+\begin{tabular}{@{}lcc@{}}
+  \toprule
+  Per decode step ($n$ tokens so far)   & naive                     & KV cache \\
+  \midrule
+  Linear layers (projections, FFN)      & \bad{$O(n\, d^2)$}        & \good{$O(d^2)$} \\
+  Attention scores                      & \bad{$O(n^2 d)$}          & \good{$O(n\, d)$} \\
+  Extra memory                          & \good{none}               & \bad{$O(n\, d)$} \\
+  \bottomrule
+\end{tabular}
+\end{center}
+
+\vfill
+
+\end{frame}
+
+% ------------------------------------------------------------------------------
+
+\begin{frame}{Memory Cost of the KV Cache}
+
+\vfill
+
+\begin{itemize}
+\item One key and one value vector of size $d_h$ per head, layer, token, and sequence in the batch
+  \item Each individual entry takes $s$ bytes, usually 16 bits ($s = 2$)
+  \item Grows \textbf{linearly} with the context length $n$ and the batch size $b$
+\end{itemize}
+
+\vfill
+
+\[
+  M_{KV} \;=\; \overbrace{\underbrace{2}_{\vec K, \vec V} \cdot \underbrace{L}_{\text{layers}} \cdot \underbrace{h}_{\text{heads}} \cdot \underbrace{d_h}_{\text{head dim.}} \cdot \underbrace{s}_{\text{bytes}}}^{\text{per token}}
+  \cdot \underbrace{n}_{\text{tokens}} \cdot \underbrace{b}_{\text{batch}}
+\]
+
+\vfill
+
+\begin{center}
+\begin{tikzpicture}[font=\scriptsize]
+  \def\cw{0.42} \def\ch{0.3}
+  % b stacked copies (one per sequence), L layers x n tokens, each cell = K and V of all heads
+  \foreach \s in {2,1}{
+    \fill[gray!20, draw=white] ({\s * 0.14}, {\s * 0.14}) rectangle ++({10 * \cw}, {4 * \ch});
+  }
+  \foreach \l in {1,...,4}{
+    \foreach \t in {1,...,10}{
+      \ifnum\t=7 \def\ck{orange!70} \def\cv{violet!60} \else \def\ck{orange!35} \def\cv{violet!25} \fi
+      \filldraw[fill=\ck, draw=white, line width=0.4pt] ({(\t - 1) * \cw}, {(\l - 1) * \ch + \ch / 2}) rectangle ++(\cw, {\ch / 2});
+      \filldraw[fill=\cv, draw=white, line width=0.4pt] ({(\t - 1) * \cw}, {(\l - 1) * \ch}) rectangle ++(\cw, {\ch / 2});
+    }
+  }
+  \draw[thick] ({6 * \cw}, 0) rectangle ({7 * \cw}, {4 * \ch});
+  \draw[decorate, decoration={brace, amplitude=4pt, mirror}] (0, -0.08) -- ({10 * \cw}, -0.08) node[midway, below=5pt] {$n$ tokens};
+  \draw[decorate, decoration={brace, amplitude=4pt}] (-0.08, 0) -- (-0.08, {4 * \ch}) node[midway, left=5pt] {$L$ layers};
+  \node[anchor=west, align=left] at ({10 * \cw + 0.5}, {3.2 * \ch}) {one token: $2 \cdot L \cdot h \cdot d_h$ values\\ (\textcolor{orange!80!black}{keys} and \textcolor{violet!80!black}{values} of all heads)};
+  \node[anchor=west, gray] at ({10 * \cw + 0.5}, {1.1 * \ch}) {$\times\, b$ sequences};
+\end{tikzpicture}
+\end{center}
+
+\vfill
+
+\end{frame}
+
+% ------------------------------------------------------------------------------
+
+\begin{frame}{Example: Llama 2 7B}
+
+\vfill
+
+\begin{itemize}
+  \item $L = 32$, $h = 32$, $d_h = 128$, 16 bits: $2 \cdot 32 \cdot 32 \cdot 128 \cdot 2$\,bytes $= 0.52$\,MB per token
+  \item Cache: 2.1\,GB per sequence of 4K tokens
+  \item Weights: $6.7$B parameters $\cdot\, 2$\,bytes $= 13.5$\,GB
+  \item 32 sequences of 4K tokens: 69\,GB of cache ($5\times$ the weights) $\rightarrow$ does not fit on an 80\,GB GPU
+\end{itemize}
+
+\medskip
+\medskip
+
+\begin{center}
+\begin{tikzpicture}[font=\scriptsize]
+  \def\s{0.082} % cm per GB
+  \foreach \lab/\kv/\txt [count=\r] in {{$b = 1$, $n = 4$K}/2.15/{15.6\,GB}, {$b = 8$, $n = 4$K}/17.2/{30.7\,GB}, {$b = 32$, $n = 4$K}/68.7/{82.2\,GB}}{
+    \pgfmathsetmacro{\y}{-(\r - 1) * 0.45}
+    \fill[gray!40] (0, \y) rectangle ({13.5 * \s}, \y + 0.3);
+    \fill[orange!50] ({13.5 * \s}, \y) rectangle ({(13.5 + \kv) * \s}, \y + 0.3);
+    \node[anchor=east] at (-0.1, \y + 0.15) {\lab};
+    \node[anchor=west] at ({(13.5 + \kv) * \s + 0.05}, \y + 0.15) {\txt};
+  }
+  \draw[red!70!black, dashed, thick] ({80 * \s}, 0.5) -- ({80 * \s}, -1.05);
+  \node[anchor=south, red!70!black] at ({80 * \s}, 0.5) {80\,GB GPU};
+  \fill[gray!40] (0, -1.35) rectangle ++(0.3, 0.2); \node[anchor=west] at (0.35, -1.25) {weights};
+  \fill[orange!50] (1.8, -1.35) rectangle ++(0.3, 0.2); \node[anchor=west] at (2.15, -1.25) {KV cache};
+\end{tikzpicture}
+\end{center}
+
+\vfill
+
+\end{frame}
+
+% ------------------------------------------------------------------------------
+
+% EXTENSION
+
+
+% ------------------------------------------------------------------------------
+
+
+
+\begin{frame}
+\vfill
+\medskip
+\medskip
+\centering\LARGE\bfseries The KV cache dominates the memory. How can we make it smaller?
+\vfill
+\end{frame}
+
+% ------------------------------------------------------------------------------
+
+\begin{frame}{Where Can We Save?}
+
+\vfill
+
+\begin{itemize}
+  \item Each factor of the cache size is a target for compression
+  \item Changing the attention architecture requires (re-)training
+  \item Eviction and quantization also work on trained models
+\end{itemize}
+
+\medskip
+\medskip
+\medskip
+
+
+\begin{center}
+\begin{tikzpicture}[
+    font=\scriptsize,
+    fac/.style={font=\large, inner sep=2pt},
+    flow/.style={->, >=stealth, gray},
+  ]
+  \def\dx{1.3}
+  \node[fac] at (-0.55, 0) {$M_{KV} =$};
+  % factors we compress in black, the others in gray
+  \foreach \f/\name/\col [count=\i] in {2/two/gray, L/L/gray, h/h/black, {d_h}/dh/gray, s/s/black, n/n/black, b/b/gray}{
+    \node[fac, text=\col] (\name) at ({(\i - 1) * \dx + 0.5}, 0) {$\f$};
+    \ifnum\i<7 \node[fac] at ({(\i - 0.5) * \dx + 0.5}, 0) {$\cdot$}; \fi
+  }
+  \draw[decorate, decoration={brace, amplitude=4pt}, gray] ({0.5 - 0.2}, 0.4) -- ({4 * \dx + 0.5 + 0.2}, 0.4)
+    node[midway, above=4pt] {per token};
+  % one row of methods, spread evenly around the factors they shrink
+  \foreach \name/\x/\col/\txt in {mh/2.87/orange!30/{MQA, GQA:\\ fewer KV heads},
+                                  ms/5.27/teal!25/{quantization:\\ fewer bits},
+                                  mn/7.67/teal!25/{eviction:\\ fewer tokens}}{
+    \node[meth=\col, text width=2.02cm, minimum height=9mm] (\name) at (\x, -1.3) {\txt};
+  }
+  \draw[flow] (h.south) -- (mh.north);
+  \draw[flow] (s.south) -- (ms.north);
+  \draw[flow] (n.south) -- (mn.north);
+\end{tikzpicture}
+\end{center}
+
+\vfill
+
+\end{frame}
+
+% ------------------------------------------------------------------------------
+
+\begin{frame}{Multi-Query Attention (MQA)}
+
+\vfill
+
+\begin{itemize}
+  \item MHA: every head has its own keys and values $\rightarrow$ $h$ key and $h$ value vectors per token and layer
+  \item MQA: all query heads share \textbf{one} key and \textbf{one} value head \citebutton{Shazeer (2019) \cite{shazeer2019fast}}{https://arxiv.org/abs/1911.02150}
+  \item Cache and memory traffic shrink by a factor of $h$ (e.g., 32), but quality degrades and training can become unstable
+\end{itemize}
+
+\medskip
+\medskip
+
+\begin{center}
+\begin{tikzpicture}[font=\scriptsize]
+  \headspanel{0}{8}{multi-head (MHA)}{8 key and value heads}
+  \headspanel{4.2}{1}{multi-query (MQA)}{1 key and value head}
+  \fill[teal!45] (7.6, 1.1) rectangle ++(0.25, 0.18); \node[anchor=west] at (7.9, 1.19) {query head};
+  \fill[orange!50] (7.6, 0.75) rectangle ++(0.25, 0.18); \node[anchor=west] at (7.9, 0.84) {key head};
+  \fill[violet!40] (7.6, 0.4) rectangle ++(0.25, 0.18); \node[anchor=west] at (7.9, 0.49) {value head};
+  \node[anchor=west, gray] at (7.6, 0.05) {cached: K, V};
+\end{tikzpicture}
+\end{center}
+
+\vfill
+
+\end{frame}
+
+% ------------------------------------------------------------------------------
+
+\begin{frame}{Grouped-Query Attention (GQA)}
+
+\vfill
+
+\begin{itemize}
+  \item Interpolates between MHA and MQA: $g$ groups of query heads, each group shares one key and one value head \citebutton{Ainslie et al. (2023) \cite{ainslie-etal-2023-gqa}}{https://aclanthology.org/2023.emnlp-main.298/}
+  \item $g = h$: MHA, $g = 1$: MQA
+  \item The cache shrinks by a factor of $h / g$
+  \item Quality close to MHA, speed close to MQA
+\end{itemize}
+
+\medskip
+\medskip
+
+\begin{center}
+\begin{tikzpicture}[font=\scriptsize]
+  \headspanel{0}{8}{MHA}{$g = h = 8$}
+  \headspanel{3.4}{2}{GQA}{$g = 2$}
+  \headspanel{6.8}{1}{MQA}{$g = 1$}
+\end{tikzpicture}
+\end{center}
+
+\vfill
+
+\end{frame}
+
+% ------------------------------------------------------------------------------
+
+% PAPER FIGURE: Ainslie et al. (2023), Figure 3 -- average performance vs. time
+% per sample for MHA-XXL, MHA-Large, MQA-XXL and GQA-8-XXL (uptrained T5).
+% Save as figure/gqa-tradeoff.png
+\begin{frame}{Uptraining: From MHA to GQA}
+
+\vfill
+
+\begin{itemize}
+  \item Convert a trained MHA checkpoint: \textbf{mean-pool} the key and value projections of the heads in each group
+  \item Continue pre-training briefly (cf.\ upcycling dense models to MoEs)
+  \item Uptrained T5-XXL with 8 groups: close to MHA quality at almost the speed of MQA \citebutton{Ainslie et al. (2023) \cite{ainslie-etal-2023-gqa}}{https://aclanthology.org/2023.emnlp-main.298/}
+\end{itemize}
+
+\medskip
+
+\begin{center}
+\begin{tikzpicture}[font=\scriptsize, baseline=(current bounding box.center)]
+  \foreach \i in {1,...,8}{
+    \filldraw[fill=orange!50, draw=white] ({(\i - 1) * 0.42}, 1.2) rectangle ++(0.36, 0.36);
+    \node[font=\tiny] at ({(\i - 1) * 0.42 + 0.18}, 1.38) {\i};
+  }
+  \node[anchor=south] at (1.6, 1.58) {$\vec W^K_1, \ldots, \vec W^K_8$};
+  \foreach \g/\x in {1/0.72, 2/2.4}{
+    \draw[decorate, decoration={brace, amplitude=3pt, mirror}] ({\x - 0.78}, 1.12) -- ({\x + 0.78}, 1.12);
+    \draw[->, >=stealth, gray] (\x, 0.95) -- node[right, font=\tiny] {mean} (\x, 0.5);
+    \filldraw[fill=orange!50, draw=white] ({\x - 0.18}, 0.1) rectangle ++(0.36, 0.36);
+  }
+  \node[anchor=north] at (1.6, 0.05) {2 key heads ($g = 2$)};
+\end{tikzpicture}%
+\hspace{0.8cm}%
+\raisebox{-0.5\height}{\includegraphics[width=0.39\textwidth]{figure/gqa-tradeoff.png}}
+\end{center}
+
+\vfill
+
+\end{frame}
+
+% ------------------------------------------------------------------------------
+
+
+
+% ------------------------------------------------------------------------------
+
+
+
+% EXTENSION
+\begin{frame}{The KV Cache in Current LLMs}
+
+\vfill
+
+\begin{itemize}
+  \item Large LLMs no longer use plain MHA
+  \item The 235B Qwen3 needs less cache per token than the 7B Llama 2
+\end{itemize}
+
+\vfill
+
+\begin{center}
+\footnotesize
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{@{}lllrrl@{}}
+  \toprule
+  Model             & Year & Attention     & Q / KV heads   & \multicolumn{2}{l}{KV cache per token} \\
+  \midrule
+  Llama 2 7B        & 2023 & MHA           & 32 / 32        & 524\,KB        & \kvbar{524} \\
+  Llama 3.1 8B      & 2024 & GQA           & 32 / 8         & 131\,KB        & \kvbar{131} \\
+  Llama 3.1 70B     & 2024 & GQA           & 64 / 8         & 328\,KB        & \kvbar{328} \\
+  Qwen3-235B-A22B   & 2025 & GQA           & 64 / 4         & 193\,KB        & \kvbar{193} \\
+  gpt-oss-120b      & 2025 & GQA     & 64 / 8         & 74\,KB     & \kvbar{74} \\
+  \bottomrule
+\end{tabular}
+\end{center}
+
+\vfill
+
+\end{frame}
+
+% ------------------------------------------------------------------------------
+
+\begin{frame}{Fewer Tokens: Sliding Windows}
+
+\vfill
+
+\begin{itemize}
+  \item Recall local attention with sliding window: each token attends only to the last $w$ tokens $\rightarrow$ cache bounded by $w$
+  \item \textbf{Rolling buffer}: position $j$ goes to slot $j \bmod w$, overwriting the oldest entry (Mistral 7B, $w = 4096$) \citebutton{Jiang et al. (2023) \cite{jiang2023mistral}}{https://arxiv.org/abs/2310.06825}
+  \item Mixed local and global layers (Gemma 3, gpt-oss): the global layers still need the full cache
+\end{itemize}
+
+\medskip
+
+\begin{center}
+\begin{tikzpicture}[font=\scriptsize, slot/.style={draw=white, minimum width=1.0cm, minimum height=4.6mm, inner sep=0pt}]
+  \def\dx{1.05} \def\dy{0.55}
+  % input sequence with positions j
+  \node[anchor=east, gray] at (0.4, 1.05) {input};
+  \foreach \w [count=\i] in {a, cat, sat, on, the, mat, .}{
+    \pgfmathtruncatemacro{\j}{\i - 1}
+    \node[tk prompt, minimum width=5mm] at ({0.8 + \j * 0.66}, 1.05) {\w};
+    \node[gray, font=\tiny] at ({0.8 + \j * 0.66}, 1.42) {\j};
+  }
+  \node[anchor=east, gray] at (0.4, 1.42) {$j$};
+  % slot labels: position j goes to slot j mod 4
+  \foreach \s in {0,...,3}{
+    \node[anchor=south, gray] at ({(\s + 1) * \dx}, 0.25) {slot \s};
+  }
+  % buffer contents (w = 4) after writing position j
+  \foreach \j/\content/\new [count=\r] in {
+      3/{a, cat, sat, on}/3,
+      4/{the, cat, sat, on}/0,
+      5/{the, mat, sat, on}/1,
+      6/{the, mat, ., on}/2}{
+    \pgfmathsetmacro{\y}{-(\r - 1) * \dy}
+    \node[anchor=east, gray] at (0.4, \y) {after $j = \j$};
+    \foreach \w [count=\s from 0] in \content {
+      \ifnum\s=\new \def\c{orange!50} \else \def\c{violet!25} \fi
+      \node[slot, fill=\c] at ({(\s + 1) * \dx}, \y) {\w};
+    }
+  }
+\end{tikzpicture}
+\end{center}
+
+\vfill
+
+\end{frame}
+
+% ------------------------------------------------------------------------------
+
+% PAPER FIGURE: Xiao et al. (2024), Figure 2 -- visualization of the average
+% attention logits in Llama-2-7B over 256 sentences (layers 0, 1, 2 vs. deeper
+% layers, where most attention goes to the first token).
+% Save as figure/attention-sinks.png
+\begin{frame}{Eviction With Full Attention}
+
+\vfill
+
+\begin{itemize}
+  \item Can we drop old tokens from a model trained with \textbf{full} attention?
+  \item In most layers, many heads put a large share of attention on the first token(s), whatever their content (\textbf{attention sinks})
+  \item A plain window fails as soon as the first tokens are evicted
+\end{itemize}
+
+\medskip
+\medskip
+\medskip
+
+
+\centering
+\includegraphics[width=\linewidth]{figure/attention-sinks.png}
+
+\vfill
+
+\end{frame}
+
+% ------------------------------------------------------------------------------
+
+\begin{frame}{StreamingLLM}
+
+\vfill
+
+\begin{itemize}
+  \item Keep the first 4 tokens (the sinks) plus a sliding window of recent tokens \citebutton{Xiao et al. (2024) \cite{xiao2024efficient}}{https://arxiv.org/abs/2309.17453}
+  \item Stable perplexity for up to 4M tokens, and up to $22\times$ faster than re-running the model on the last $w$ tokens at every step
+  \item Everything outside the window is forgotten
+\end{itemize}
+
+\medskip
+\medskip
+
+\begin{center}
+\begin{tikzpicture}[font=\scriptsize]
+  \def\cs{0.16}
+  \attnmask{0}{16}{\cs}{(\kk <= \qq) ? 1 : 0}
+  \attnmask{3.55}{16}{\cs}{(\kk <= \qq && \qq - \kk < 5) ? 1 : 0}
+  \attnmask{7.1}{16}{\cs}{(\kk > \qq) ? 0 : ((\kk <= 2) ? 3 : ((\qq - \kk < 5) ? 1 : 0))}
+  \node[anchor=north, align=center] at (1.28, -0.08) {full cache\\ memory grows with $n$};
+  \node[anchor=north, align=center] at (4.83, -0.08) {window\\ \bad{breaks once sinks are evicted}};
+  \node[anchor=north, align=center] at (8.38, -0.08) {sinks + window\\ \good{stable}};
+  \node[anchor=south] at (1.28, 2.58) {keys};
+  \node[anchor=south, rotate=90] at (-0.02, 1.28) {queries};
+  \node[anchor=south, gray] at (8.38, 2.58) {here: 2 sinks, window 5};
+\end{tikzpicture}
+\end{center}
+
+\vfill
+
+\end{frame}
+
+% ------------------------------------------------------------------------------
+
+\begin{frame}{Heavy Hitters (H$_2$O)}
+
+\vfill
+
+\begin{itemize}
+  \item Attention is sparse: a small set of tokens receives most of the attention mass (\textbf{heavy hitters})
+  \item H$_2$O keeps most recent tokens plus tokens with largest \textbf{accumulated} attention, evicting in every step \citebutton{Zhang et al. (2023) \cite{zhang2023h2o}}{https://arxiv.org/abs/2306.14048}
+  \item With 20\,\% of the cache, quality stays close to the full cache
+\end{itemize}
+
+\medskip
+\medskip
+
+\begin{center}
+\begin{tikzpicture}[font=\scriptsize]
+  \def\bw{0.68} \def\s{1.6}
+  % kind: 0 = evicted, 1 = recent, 3 = heavy hitter
+  \foreach \w/\a/\kind [count=\i] in {\texttt{<s>}/0.90/3, The/0.15/0, capital/0.50/3, of/0.10/0, France/0.70/3, {,}/0.20/0,
+                                      known/0.12/0, for/0.08/0, the/0.10/0, Eiffel/0.30/1, Tower/0.25/1, {,}/0.20/1}{
+    \pgfmathsetmacro{\x}{(\i - 1) * \bw}
+    \ifcase\kind \def\c{gray!30}\or \def\c{teal!50}\or \def\c{teal!50}\or \def\c{orange!55}\fi
+    \fill[\c] (\x, 0) rectangle ++(0.5, {\a * \s});
+    \node[anchor=north, font=\tiny] at ({\x + 0.25}, 0) {\w};
+    \ifnum\kind=0
+      \draw[red!70!black, thick] ({\x + 0.15}, -0.62) -- ({\x + 0.35}, -0.42);
+      \draw[red!70!black, thick] ({\x + 0.15}, -0.42) -- ({\x + 0.35}, -0.62);
+    \fi
+  }
+  \draw (-0.1, 0) -- ({12 * \bw}, 0);
+  \node[anchor=south] at ({6 * \bw}, 1.5) {accumulated attention per cached token (budget: 6 tokens)};
+  \fill[orange!55] (0.1, -1.05) rectangle ++(0.25, 0.18); \node[anchor=west] at (0.4, -0.96) {heavy hitter};
+  \fill[teal!50] (2.3, -1.05) rectangle ++(0.25, 0.18); \node[anchor=west] at (2.6, -0.96) {recent};
+  \node[red!70!black] at (4.25, -0.96) {$\times$}; \node[anchor=west] at (4.4, -0.96) {evicted};
+\end{tikzpicture}
+\end{center}
+
+\vfill
+
+\end{frame}
+
+% ------------------------------------------------------------------------------
+
+% EXTENSION
+\begin{frame}{Limits of Eviction}
+
+\vfill
+
+\begin{itemize}
+  \item Evicted tokens are gone for good $\rightarrow$ the cache becomes a lossy summary, like the fixed-size SSM state
+  \item Importance changes: a token that was ignored so far may be needed for a later question
+  \item Alternative: keep everything, but \textbf{read} only the most relevant entries $\rightarrow$ saves bandwidth, not memory \citebutton{DeepSeek-AI (2025) \cite{deepseekai2025v32}}{https://arxiv.org/abs/2512.02556}
+\end{itemize}
+
+\medskip
+
+\begin{center}
+\begin{tikzpicture}[font=\scriptsize]
+  \foreach \w/\x [count=\i] in {The/0, code/0.72, is/1.38, 7341/2.08, {.}/2.72, We/3.25, talked/3.98, about/4.85, \ldots/5.6}{
+    \ifnum\i=4
+      \node[tk off] (t\i) at (\x, 0) {\w};
+    \else
+      \node[tk prompt] (t\i) at (\x, 0) {\w};
+    \fi
+  }
+  \draw[red!70!black, thick] ([shift={(-2pt,-2pt)}]t4.south west) -- ([shift={(2pt,2pt)}]t4.north east);
+  \node[anchor=north, red!70!black] at (t4.south) {evicted};
+  \node[tk new, anchor=west] (q) at (6.1, 0) {What was the code?};
+  \draw[->, >=stealth, thick, orange!80!black, dashed] (q.north) to[bend right=20] node[above, pos=0.5] {?} (t4.north);
+\end{tikzpicture}
+\end{center}
+
+\vfill
+
+\end{frame}
+
+% ------------------------------------------------------------------------------
+
+% EXTENSION
+\begin{frame}{Fewer Bits: KV Cache Quantization}
+
+\vfill
+
+\begin{itemize}
+  \item Store keys and values with fewer bits: 8, 4, or even 2 instead of 16
+  \item Works without retraining, but fewer bits mean more rounding error, so quality drops at very low precision
+  \item Combines with the other methods (e.g., GQA with an 8-bit cache)
+\end{itemize}
+
+\medskip
+\medskip
+
+\begin{center}
+\begin{tikzpicture}[font=\scriptsize]
+  \def\s{0.4} % cm per GB
+  \foreach \bits/\gb/\txt [count=\r] in {16/17.2/{17.2\,GB}, 8/8.6/{8.6\,GB}, 4/4.3/{4.3\,GB}, 2/2.15/{2.1\,GB}}{
+    \pgfmathsetmacro{\y}{-(\r - 1) * 0.45}
+    \pgfmathsetmacro{\c}{(\r == 1) ? 30 : 55}
+    \fill[orange!\c] (0, \y) rectangle ({\gb * \s}, \y + 0.3);
+    \node[anchor=east] at (-0.1, \y + 0.15) {\bits\ bits};
+    \node[anchor=west] at ({\gb * \s + 0.05}, \y + 0.15) {\txt};
+  }
+  \node[anchor=south] at ({8.6 * \s}, 0.4) {KV cache of Llama 3 8B, one sequence of 128K tokens};
+\end{tikzpicture}
+\end{center}
+
+\vfill
+
+\end{frame}
+
+
+% ==============================================================================
+\section{Speculative Decoding}
+% ==============================================================================
+
+
+\begin{frame}{Observation: Decoding is Memory-Bound}
+
+\vfill
+
+\begin{itemize}
+  \item Each decode step reads \textbf{all} weights from GPU memory, but does only c.\ 2 FLOPs per weight and token
+  \item \textbf{Memory-bound}: moving the data, not the arithmetic, limits the speed (the compute units mostly wait)
+  \item Several tokens in one pass reuse every weight read $\rightarrow$ about as fast as a single token (up to c.\ 300 tokens)
+\end{itemize}
+
+\medskip
+\medskip
+
+\begin{center}
+\begin{tikzpicture}[font=\scriptsize]
+  \def\ms{1.4} % cm per ms
+  % Llama 2 7B on one H100: reading 13.5 GB takes 4.0 ms, compute is 0.0136 ms per token
+  \foreach \lab/\tc/\tot [count=\r] in {1 token/0.0136/{4.0\,ms}, 5 tokens/0.068/{4.0\,ms}, 300 tokens/4.08/{4.1\,ms}}{
+    \pgfmathsetmacro{\y}{-(\r - 1) * 0.55}
+    \fill[orange!45] (0, \y) rectangle ({4.0 * \ms}, {\y + 0.18});
+    \fill[teal!60] (0, {\y - 0.21}) rectangle ({max(0.04, \tc * \ms)}, {\y - 0.03});
+    \node[anchor=east] at (-0.1, {\y - 0.02}) {\lab};
+    \node[anchor=west] at ({4.15 * \ms}, {\y - 0.02}) {$\approx$ \tot};
+  }
+  \draw[->, >=stealth, gray] (0, -1.4) -- ({4.5 * \ms}, -1.4) node[right] {time};
+  \foreach \t in {0,...,4}{
+    \draw[gray] ({\t * \ms}, -1.4) -- ({\t * \ms}, -1.46) node[below] {\t\,ms};
+  }
+  \fill[orange!45] (0, 0.38) rectangle ++(0.3, 0.16); \node[anchor=west] at (0.35, 0.46) {reading the weights (Llama 2 7B)};
+  \fill[teal!60] (4.7, 0.38) rectangle ++(0.3, 0.16); \node[anchor=west] at (5.05, 0.46) {computing};
+\end{tikzpicture}\\
+\end{center}
+
+\vfill
+
+\end{frame}
+
+\begin{frame}
+\vfill
+\medskip
+\medskip
+\centering\LARGE\bfseries Can we get several useful tokens out of one forward pass during decoding?
+\vfill
+\end{frame}
+
+% ------------------------------------------------------------------------------
+
+\begin{frame}{Checking Is Cheaper Than Generating}
+
+\vfill
+
+\begin{itemize}
+  \item Given guesses for the next $k$ tokens, the model can \textbf{check} all of them in one forward pass (as in prefill)
+  \item Memory-bound: a pass over $k + 1$ tokens takes about as long as a pass over a single token
+  \item If we can \textbf{guess} future tokens cheaply, checking the guesses is almost free
+\end{itemize}
+
+\medskip
+\medskip
+
+\begin{center}
+\begin{tikzpicture}[font=\scriptsize]
+  % Llama 2 7B on one H100: max(13.5 GB / 3.35 TB/s = 4.0 ms, k * 0.0136 ms); equal at k = c. 295
+  \def\sx{2.0} \def\sy{0.13}
+  % flat part: limited by reading the weights (orange); rising part: limited by computing (teal)
+  \draw[orange!80!black, very thick] (0, {4.0 * \sy}) -- ({\sx * log10(295)}, {4.0 * \sy});
+  \draw[teal!70!black, very thick, domain={log10(295)}:{log10(1024)}, samples=20] plot ({\sx * \x}, {\sy * 0.0136 * 10^\x});
+  % the three cases from the previous slide; 5 tokens highlighted
+  \foreach \k in {1, 300}{
+    \pgfmathsetmacro{\t}{max(4.0, 0.0136 * \k)}
+    \fill ({\sx * log10(\k)}, {\t * \sy}) circle (1.6pt);
+  }
+  \filldraw[fill=violet!70!black, draw=white, thick] ({\sx * log10(5)}, {4.0 * \sy}) circle (2.6pt);
+  \node[anchor=west, violet!70!black, font=\scriptsize\bfseries] (g) at ({\sx * log10(5) + 0.45}, 0.2) {1 token $+$ 4 guesses};
+  \draw[->, >=stealth, violet!70!black, thick] (g.west) -- ({\sx * log10(5) + 0.07}, {4.0 * \sy - 0.07});
+  \draw[->, >=stealth] (0, 0) -- ({\sx * 3.2}, 0) node[right] {tokens per pass};
+  \draw[->, >=stealth] (0, 0) -- (0, {17 * \sy}) node[above] {time per pass};
+  \foreach \v in {1, 10, 100, 1000}{
+    \draw ({\sx * log10(\v)}, 0) -- ({\sx * log10(\v)}, -0.06) node[below] {\v};
+  }
+  \foreach \v in {5, 10, 15}{
+    \draw (0, {\v * \sy}) -- (-0.06, {\v * \sy}) node[left] {\v\,ms};
+  }
+  \node[anchor=south, orange!70!black] at ({\sx * 1.5}, {4.0 * \sy}) {flat: limited by reading the weights};
+  \node[anchor=west, teal!60!black, align=left] at ({\sx * 3.02}, {6 * \sy}) {limited by\\ computing};
+\end{tikzpicture}
+\end{center}
+
+\vfill
+
+\end{frame}
+
+% ------------------------------------------------------------------------------
+
+\begin{frame}{Blockwise Parallel Decoding}
+
+\vfill
+
+\begin{itemize}
+  \item Add $k - 1$ \textbf{proposal heads} to the base model: head $i$ predicts token $t + i$ from the same hidden state \citebutton{Stern et al. (2018) \cite{stern2018blockwise}}{https://arxiv.org/abs/1811.03115}
+  \item Head 1 is the original LM head: its prediction is always correct
+  \item Each iteration: \textbf{predict} a block, \textbf{verify} it with the base model, \textbf{accept} the longest correct prefix
+\end{itemize}
+
+\medskip
+\medskip
+
+\begin{center}
+\begin{tikzpicture}[
+    font=\scriptsize,
+    head/.style={draw, rounded corners=2pt, minimum width=1.5cm, minimum height=5mm, align=center},
+    flow/.style={->, >=stealth, gray},
+  ]
+  \foreach \w [count=\i] in {We, took, a}{
+    \node[tk prompt, minimum width=8mm] (c\i) at ({(\i - 1) * 0.95}, 0) {\w};
+  }
+  \node[draw, rounded corners=3pt, fill=violet!15, minimum width=2.8cm, minimum height=5mm] (tf) at (0.95, 0.8) {transformer};
+  \foreach \i in {1,2,3}{ \draw[flow] (c\i) -- (c\i |- tf.south); }
+  \node[draw, rounded corners=2pt, fill=gray!15] (h) at (3.4, 0.8) {$\vec h_t$};
+  \draw[flow] (tf) -- (h);
+  \foreach \i/\y/\c/\lab/\w in {1/1.6/gray!20/{head 1 (LM head)}/train, 2/0.8/orange!35/{head 2}/to, 3/0/orange!35/{head 3}/Berlin}{
+    \node[head, fill=\c] (p\i) at (5.4, \y) {\lab};
+    \draw[flow] (h.east) -- (p\i.west);
+    \node[tk draft, minimum width=1.1cm] (o\i) at (7.6, \y) {\w};
+    \draw[flow] (p\i) -- (o\i);
+    \pgfmathtruncatemacro{\off}{\i}
+    \node[anchor=west, gray] at (8.2, \y) {$t + \off$};
+  }
+\end{tikzpicture}
+\end{center}
+
+\vfill
+
+\end{frame}
+
+% ------------------------------------------------------------------------------
+
+% Alternative PAPER FIGURE: Stern et al. (2018), Figure 1 -- the three substeps
+% (predict, verify, accept) on "I saw a dog ride in the bus".
+\begin{frame}{Predict, Verify, Accept}
+
+\vfill
+
+\begin{itemize}
+  \item \textbf{Predict}: all heads propose in parallel: \textit{train to Berlin}
+  \item \textbf{Verify}: one pass of the base model over the block gives its greedy prediction after each proposed prefix
+  \item \textbf{Accept}: keep proposals as long as they match: \textit{train to} (2 tokens in one iteration)
+  \item The verify pass also runs all heads $\rightarrow$ it already proposes the next block (1 pass per iteration)
+\end{itemize}
+
+\medskip
+
+\begin{center}
+\begin{tikzpicture}[font=\scriptsize]
+  \def\dx{1.05} \def\dy{0.78}
+  \foreach \r/\lab in {0/predict, 1/verify, 2/accept}{
+    \node[anchor=east, font=\scriptsize\bfseries] at (-0.55, {-\r * \dy}) {\lab};
+    \foreach \w [count=\i] in {We, took, a}{
+      \node[tk prompt, minimum width=8.5mm] at ({(\i - 1) * \dx}, {-\r * \dy}) {\w};
+    }
+  }
+  % predict
+  \foreach \w [count=\i] in {train, to, Berlin}{
+    \node[tk draft, minimum width=8.5mm] at ({(\i + 2) * \dx}, 0) {\w};
+  }
+  % verify: greedy prediction of the base model after each prefix
+  \node[tk acc, minimum width=8.5mm] at ({3 * \dx}, -\dy) {train};
+  \node[tk acc, minimum width=8.5mm] at ({4 * \dx}, -\dy) {to};
+  \node[tk rej, minimum width=8.5mm] at ({5 * \dx}, -\dy) {Berlin};
+  \node[teal!60!black] at ({3 * \dx}, {-\dy + 0.37}) {$\checkmark$};
+  \node[teal!60!black] at ({4 * \dx}, {-\dy + 0.37}) {$\checkmark$};
+  \node[red!70!black] at ({5 * \dx}, {-\dy + 0.37}) {$\times$};
+  \node[anchor=west, align=left, gray] at ({5.6 * \dx}, -\dy) {base model says\\ \textit{Munich}};
+  % accept
+  \node[tk acc, minimum width=8.5mm] at ({3 * \dx}, {-2 * \dy}) {train};
+  \node[tk acc, minimum width=8.5mm] at ({4 * \dx}, {-2 * \dy}) {to};
+  \node[tk, dashed, minimum width=8.5mm, text=gray] at ({5 * \dx}, {-2 * \dy}) {Munich};
+  \node[anchor=west, align=left, gray] at ({5.6 * \dx}, {-2 * \dy}) {starts the next block};
+\end{tikzpicture}
+\end{center}
+
+\vfill
+
+\end{frame}
+
+% ------------------------------------------------------------------------------
+
+\begin{frame}{Results and Limitations}
+
+\vfill
+
+\begin{itemize}
+  \item Up to $2\times$ fewer iterations without quality loss (up to $7\times$ with a slight loss), and up to $4\times$ wall-clock speedup
+  \item \textbf{Greedy only}: proposals must equal the argmax, so no sampling
+  \item \textbf{Independent guesses}: each head picks its own argmax, without knowing what the others proposed (cf.\ \textit{San York} in MDLMs)
+\end{itemize}
+
+\vfill
+
+\end{frame}
+
+% ------------------------------------------------------------------------------
+
+\begin{frame}{Speculative Decoding}
+
+\vfill
+
+\begin{itemize}
+  \item Guess with a small \textbf{draft model} $q$ that runs autoregressively $\rightarrow$ coherent guesses \citebutton{Leviathan et al. (2023) \cite{leviathan2023fast}}{https://arxiv.org/abs/2211.17192} \citebutton{Chen et al. (2023) \cite{chen2023accelerating}}{https://arxiv.org/abs/2302.01318}
+  \item Draft $\gamma$ tokens, then one pass of the \textbf{target model} $p$ scores all of them, plus the next position
+  \item Accept the longest valid prefix, then add one token from the target (orange) $\rightarrow$ 1 to $\gamma + 1$ tokens per target pass
+\end{itemize}
+
+\medskip
+\medskip
+\medskip
+\medskip
+
+
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \def\dx{1.0}
+  % draft model q: generates the drafts one by one (autoregressively)
+  \node[tk prompt, minimum width=8mm] (t0) at (0, 1.5) {The};
+  \foreach \w [count=\i] in {cat, sat, on, a}{
+    \pgfmathtruncatemacro{\j}{\i - 1}
+    \node[tk draft, minimum width=8mm] (t\i) at ({\i * \dx}, 1.5) {\w};
+    \draw[->, >=stealth, violet!70!black] (t\j.north) to[bend left=55]
+      node[circle, fill=violet!35, inner sep=0.8pt, font=\tiny] {$q$} (t\i.north);
+  }
+  \node[anchor=east, violet!70!black] at (-0.55, 1.5) {draft model $q$};
+  % target model p: one parallel pass over all positions
+  \node[draw=orange!80!black, fill=orange!30, rounded corners=2pt, minimum height=4.5mm,
+        minimum width={4 * \dx cm + 0.8cm}, anchor=west] (p) at (-0.4, 0.85) {one parallel pass};
+  \node[anchor=east, orange!70!black] at (-0.55, 0.85) {target model $p$};
+  \foreach \i in {0,...,4}{
+    \draw[->, >=stealth, gray] (t\i.south) -- (t\i.south |- p.north);
+  }
+  % verification and output
+  \node[anchor=east] at (-0.55, 0.05) {output};
+  \node[tk prompt, minimum width=8mm] at (0, 0.05) {The};
+  \foreach \w/\ok [count=\i] in {cat/1, sat/1, on/1, a/0}{
+    \ifnum\ok=1
+      \node[teal!60!black] at ({\i * \dx}, 0.43) {$\checkmark$};
+      \node[tk acc, minimum width=8mm] at ({\i * \dx}, 0.05) {\w};
+    \else
+      \node[red!70!black] at ({\i * \dx}, 0.43) {$\times$};
+      \node[tk corr, minimum width=8mm] at ({\i * \dx}, 0.05) {the};
+    \fi
+  }
+  \node[anchor=west, align=left, gray] at ({4.55 * \dx}, 0.05) {4 tokens from\\ 1 target pass};
+  % timeline: cost
+%  \node[anchor=east] at (-0.55, -0.6) {speculative};
+%  \foreach \i in {1,...,4}{
+%    \fill[violet!35, rounded corners=1pt] ({-0.4 + (\i - 1) * 0.32}, -0.75) rectangle ++(0.28, 0.3);
+%    \node[font=\tiny] at ({-0.26 + (\i - 1) * 0.32}, -0.6) {$q$};
+%  }
+%  \fill[orange!45, rounded corners=1pt] (0.9, -0.75) rectangle ++(1.1, 0.3);
+%  \node at (1.45, -0.6) {$p$};
+%  \node[anchor=east] at (-0.55, -1.05) {plain};
+%  \foreach \i in {1,...,4}{
+%    \fill[orange!45, rounded corners=1pt] ({-0.4 + (\i - 1) * 1.15}, -1.2) rectangle ++(1.1, 0.3);
+%    \node at ({0.15 + (\i - 1) * 1.15}, -1.05) {$p$};
+%  }
+%  \draw[->, >=stealth, gray] (-0.45, -1.35) -- (4.4, -1.35) node[right] {time};
+\end{tikzpicture}
+
+\vfill
+
+\end{frame}
+
+% ------------------------------------------------------------------------------
+
+% PAPER FIGURE: Leviathan et al. (2023), Figure 1 -- each line is one
+% iteration; green: accepted draft tokens, red: rejected drafts, blue: the
+% target model's corrections. Save as figure/speculative-example.png
+\begin{frame}{Speculative Decoding in Action}
+
+\vfill
+
+\begin{itemize}
+  \item Each line is one iteration: draft tokens accepted (green), rejected (red), and the target's correction (blue)
+  \item Here: 6M draft model, 97M target model
+\end{itemize}
+
+\medskip
+\medskip
+\medskip
+\medskip
+
+
+\centering
+\includegraphics[width=0.95\linewidth]{figure/speculative_decoding_long.png}
+
+\vfill
+
+\end{frame}
+
+% ------------------------------------------------------------------------------
+
+\begin{frame}{Speculative Sampling: Accept or Reject}
+
+\vfill
+
+\begin{itemize}
+  \item Draft $\tilde x \sim q(\cdot)$, the target pass gives $p(\cdot)$ at the same position
+  \item Accept $\tilde x$ with probability $\min\big(1, p(\tilde x) / q(\tilde x)\big)$ $\rightarrow$ $\tilde x$ is always accepted if $p(\tilde x) \ge q(\tilde x)$
+  \item If rejected: sample from \textbf{residual} $p'(x) \propto \max\big(0, p(x) - q(x)\big)$, discard the rest of the draft
+  \item Repeat position by position along the draft
+\end{itemize}
+
+\medskip
+\medskip
+
+
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \def\bw{0.85} \def\s{2.6}
+  % one position: draft q (violet) vs. target p (teal), with the numbers in rows below
+  \foreach \w/\q/\p/\acc [count=\i] in {cat/0.30/0.10/{$\tfrac{1}{3}$}, dog/0.40/0.45/1, fox/0.10/0.25/1, owl/0.15/0.15/1, cow/0.05/0.05/1}{
+    \pgfmathsetmacro{\x}{(\i - 1) * \bw + 0.42}
+    \fill[violet!45] ({\x - 0.3}, 0) rectangle ++(0.28, {\q * \s});
+    \fill[teal!55]   ({\x + 0.02}, 0) rectangle ++(0.28, {\p * \s});
+    \node[anchor=north] at (\x, -0.02) {\w};
+    \node[violet!70!black] at (\x, -0.6) {\q};
+    \node[teal!50!black] at (\x, -0.95) {\p};
+    \ifnum\i=1 \def\c{red!70!black} \else \def\c{black} \fi
+    \node[\c] at (\x, -1.32) {\acc};
+  }
+  \draw (0, 0) -- ({5 * \bw}, 0);
+  \node[anchor=east, violet!70!black] at (-0.05, -0.6) {draft $q$};
+  \node[anchor=east, teal!50!black] at (-0.05, -0.95) {target $p$};
+  \node[anchor=east] at (-0.05, -1.32) {$P(\text{accept})$};
+  % residual: where the target wants more than the draft offers
+  \begin{scope}[xshift=5.4cm]
+    \foreach \w/\r [count=\i] in {cat/0, dog/0.25, fox/0.75, owl/0, cow/0}{
+      \pgfmathsetmacro{\x}{(\i - 1) * 0.45}
+      \fill[orange!55] (\x, 0) rectangle ++(0.34, {\r * 1.4});
+      \node[anchor=north, font=\tiny] at ({\x + 0.17}, -0.02) {\w};
+    }
+    \node[anchor=south, font=\tiny, orange!70!black] at (0.62, {0.25 * 1.4}) {0.25};
+    \node[anchor=south, font=\tiny, orange!70!black] at (1.07, {0.75 * 1.4}) {0.75};
+    \draw (0, 0) -- (2.25, 0);
+    \node[anchor=south] at (1.12, 1.35) {after a rejection: $p' \propto \max(0, p - q)$};
+    \node[anchor=north, align=center, gray] at (1.12, -0.45) {dog: $0.05 \to 0.25$\\ fox: $0.15 \to 0.75$};
+  \end{scope}
+\end{tikzpicture}
+
+\vfill
+
+\end{frame}
+
+% ------------------------------------------------------------------------------
+
+
+\begin{frame}{Why the Output Is Exact}
+
+\vfill
+
+\begin{itemize}
+  \item Probability that the draft proposes $x$ and the target keeps it: \[q(x) \cdot \min\big(1, \tfrac{p(x)}{q(x)}\big) = \min\big(p(x), q(x)\big)\]
+  \item Overall, a draft is accepted with probability $\beta = \sum_x \min\big(p(x), q(x)\big)$ and rejected with $1 - \beta$
+  \item Hence:
+ \begin{align*}
+  P(\text{out} = x)
+  &= \underbrace{\min(p, q)}_{\text{draft accepted}}
+   + \underbrace{(1 - \beta)}_{\text{rejected}} \cdot \underbrace{\frac{\max(0,\, p - q)}{1 - \beta}}_{p'(x)}\\
+  &= \min(p, q) + \max(0,\, p - q) \;=\; p(x)
+\end{align*}
+  \item Exact for \textbf{any} draft model (a better draft only increases $\beta$)
+\end{itemize}
+
+\vfill
+
+\end{frame}
+
+
+\begin{frame}{Worked Example}
+
+\vfill
+
+\begin{itemize}
+  \item Same position as before: the draft overestimates \textit{cat} and underestimates \textit{dog} and \textit{fox}
+  \item Kept drafts contribute $\min(p, q)$, rejections fill the gaps via $p'$ $\rightarrow$ the last row equals $p$
+\end{itemize}
+
+\medskip
+
+\begin{center}
+\scriptsize
+\setlength{\tabcolsep}{4.5pt}
+\renewcommand{\arraystretch}{1.25}
+\begin{tabular}{@{}lcccccl@{}}
+  \toprule
+                                                     & cat                & dog  & fox  & owl  & cow  & sum \\
+  \midrule
+  \textcolor{violet!70!black}{draft $q(x)$}          & 0.30               & 0.40 & 0.10 & 0.15 & 0.05 & 1 \\
+  \textcolor{teal!50!black}{target $p(x)$}           & 0.10               & 0.45 & 0.25 & 0.15 & 0.05 & 1 \\
+  \midrule
+  1.\ keep if drafted: $\min(1, p / q)$               & \bad{$\tfrac{1}{3}$} & 1  & 1    & 1    & 1    & \\
+  2.\ drafted and kept: $\min(p, q)$                  & \good{0.10} & \good{0.40} & \good{0.10} & \good{0.15} & \good{0.05} & \good{$\beta = 0.8$} \\
+  3.\ residual: $p' \propto \max(0, p - q)$           & 0           & 0.25        & 0.75        & 0           & 0           & 1 \\
+  4.\ rejected, then resampled: $(1 - \beta)\, p'$    & \org{0}     & \org{0.05}  & \org{0.15}  & \org{0}     & \org{0}     & \org{$1 - \beta = 0.2$} \\
+  \midrule
+  5.\ output: \good{kept} $+$ \org{resampled}         & \textbf{0.10} & \textbf{0.45} & \textbf{0.25} & \textbf{0.15} & \textbf{0.05} & $= p$ \\
+  \bottomrule
+\end{tabular}
+\end{center}
+
+\vfill
+
+\end{frame}
+
+
+
+% ------------------------------------------------------------------------------
+
+
+
+% ------------------------------------------------------------------------------
+
+\begin{frame}{Speculative Decoding in Practice}
+
+\vfill
+
+\begin{itemize}
+  \item T5-XXL (11B) with a small T5 as draft: 2--$3\times$ faster with identical outputs; Chinchilla (70B) with a 4B draft: 2--$2.5\times$
+  \item The draft must share the tokenizer and imitate the target well
+  \item Gains shrink with large batches: with $b$ sequences and $\gamma$ drafts, each pass processes $b (\gamma + 1)$ tokens $\rightarrow$ verification is no longer free once this exceeds c.\ 300
+\end{itemize}
+
+\medskip
+\medskip
+
+
+\begin{center}
+\begin{tikzpicture}[font=\scriptsize]
+  \def\sx{1.75}
+  % tokens per target pass, log scale from 0.5 to 1000; ridge of the H100 at c. 295
+  \pgfmathsetmacro{\ridge}{\sx * (log10(295) + 0.3)}
+  \pgfmathsetmacro{\xmax}{\sx * 3.3}
+  \fill[teal!10] (\ridge, -1.95) rectangle (\xmax, 0.3);
+  \draw[teal!60!black, dashed] (\ridge, -1.95) -- (\ridge, 0.3);
+  \node[anchor=south, teal!60!black, align=center] at ({(\ridge + \xmax) / 2}, 0.3) {compute-bound:\\ not free anymore};
+  \foreach \b [count=\r] in {1, 16, 64}{
+    \pgfmathsetmacro{\y}{-(\r - 1) * 0.7}
+    \pgfmathsetmacro{\spec}{5 * \b}
+    \pgfmathsetmacro{\xb}{\sx * (log10(\b) + 0.3)}
+    \pgfmathsetmacro{\xs}{\sx * (log10(\spec) + 0.3)}
+    \fill[gray!45] (0, \y) rectangle (\xb, {\y + 0.2});
+    \fill[violet!40] (0, {\y - 0.24}) rectangle (\xs, {\y - 0.04});
+    \node[anchor=west, font=\tiny] at ({\xb + 0.03}, {\y + 0.1}) {\b};
+    \node[anchor=west, font=\tiny] at ({\xs + 0.03}, {\y - 0.14}) {\pgfmathprintnumber{\spec}};
+    \node[anchor=east] at (-0.1, {\y - 0.02}) {$b = \b$};
+  }
+  \draw[gray] (0, -1.95) -- (\xmax, -1.95);
+  \foreach \v in {1, 10, 100, 1000}{
+    \draw[gray] ({\sx * (log10(\v) + 0.3)}, -1.95) -- ({\sx * (log10(\v) + 0.3)}, -1.88);
+    \node[anchor=north, gray] at ({\sx * (log10(\v) + 0.3)}, -1.95) {\v};
+  }
+  \node[anchor=north] at ({\xmax / 2}, -2.25) {tokens per target pass (log scale)};
+  % legend
+  \fill[gray!45] (-1.2, 0.78) rectangle ++(0.25, 0.16); \node[anchor=west] at (-0.9, 0.86) {normal decoding: $b$};
+  \fill[violet!40] (-1.2, 0.46) rectangle ++(0.25, 0.16); \node[anchor=west] at (-0.9, 0.54) {speculative, $\gamma = 4$: $b\,(\gamma + 1)$};
+\end{tikzpicture}
+\end{center}
+
+\vfill
+
+\end{frame}
+
+% ------------------------------------------------------------------------------
+
+\begin{frame}{Draft Trees}
+
+\vfill
+
+\begin{itemize}
+  \item With a single draft, everything after the first rejection is wasted
+  \item Draft a \textbf{tree} instead: several candidates per position $\rightarrow$ more chances to accept a long path \citebutton{Miao et al. (2024) \cite{miao2024specinfer}}{https://arxiv.org/abs/2305.09781}
+  \item Verify the whole tree in \textbf{one} target pass, then accept the longest valid path
+\end{itemize}
+
+\medskip
+\medskip
+
+\begin{center}
+\begin{tikzpicture}[
+    font=\scriptsize,
+    edge/.style={gray!70, thick},
+    acc/.style={teal!60!black, very thick},
+  ]
+  \node[tk prompt, minimum width=9mm] (r) at (0, 0) {The};
+  \node[tk acc, minimum width=9mm] (cat) at (1.8, 0.55) {cat};
+  \node[tk draft, minimum width=9mm] (dog) at (1.8, -0.55) {dog};
+  \node[tk acc, minimum width=9mm] (sat) at (3.6, 0.95) {sat};
+  \node[tk draft, minimum width=9mm] (is) at (3.6, 0.15) {is};
+  \node[tk draft, minimum width=9mm] (ran) at (3.6, -0.55) {ran};
+  \node[tk acc, minimum width=9mm] (on) at (5.4, 0.95) {on};
+  \node[tk draft, minimum width=9mm] (down) at (5.4, 0.25) {down};
+  \draw[acc] (r) -- (cat); \draw[edge] (r) -- (dog);
+  \draw[acc] (cat) -- (sat); \draw[edge] (cat) -- (is); \draw[edge] (dog) -- (ran);
+  \draw[acc] (sat) -- (on); \draw[edge] (sat) -- (down);
+  \foreach \d/\x in {1/1.8, 2/3.6, 3/5.4}{
+    \node[gray] at (\x, -1.05) {depth \d};
+  }
+  \node[anchor=west, align=left, teal!60!black] at (6.1, 0.95) {accepted path:\\ 3 drafts $+$ 1 target token};
+\end{tikzpicture}
+\end{center}
+
+\vfill
+
+\end{frame}
+
+% ------------------------------------------------------------------------------
+
+\begin{frame}{Tree Attention}
+
+\vfill
+
+\begin{itemize}
+  \item Flatten the tree into one sequence; each token attends to the cached prefix and to its \textbf{ancestors} only
+  \item Positions (e.g., for RoPE) follow the depth in the tree, not the index in the sequence
+  \item Speculative sampling extends to trees: test the candidates one after another, updating the residual after each rejection
+\end{itemize}
+
+\medskip
+\medskip
+
+\begin{center}
+\begin{tikzpicture}[font=\scriptsize]
+  \def\cs{0.34}
+  % sequence order: cat, dog, sat, is, ran, on, down (ancestors incl. self)
+  \foreach \row [count=\qq] in {{1,0,0,0,0,0,0}, {0,1,0,0,0,0,0}, {1,0,1,0,0,0,0}, {1,0,0,1,0,0,0},
+                                 {0,1,0,0,1,0,0}, {1,0,1,0,0,1,0}, {1,0,1,0,0,0,1}}{
+    % cached prefix column
+    \filldraw[fill=gray!35, draw=white, line width=0.4pt] (0, {(7 - \qq) * \cs}) rectangle ++(\cs, \cs);
+    \foreach \m [count=\kk] in \row {
+      \ifnum\m=1 \def\c{teal!50} \else \def\c{gray!8} \fi
+      \filldraw[fill=\c, draw=white, line width=0.4pt] ({\kk * \cs + 0.08}, {(7 - \qq) * \cs}) rectangle ++(\cs, \cs);
+    }
+  }
+  \foreach \w/\d [count=\i] in {cat/1, dog/1, sat/2, is/2, ran/2, on/3, down/3}{
+    \node[anchor=east] at (-0.05, {(7.5 - \i) * \cs}) {\w\ \textcolor{gray}{(\d)}};
+    \node[anchor=west, rotate=90, inner sep=1pt] at ({\i * \cs + 0.08 + \cs / 2}, {7 * \cs + 0.03}) {\w};
+  }
+  \node[anchor=west, rotate=90, inner sep=1pt] at ({\cs / 2}, {7 * \cs + 0.03}) {\textit{The}};
+  \node[anchor=west, align=left] at ({8 * \cs + 0.6}, {4.8 * \cs}) {\textcolor{gray}{gray}: cached prefix};
+  \node[anchor=west, align=left] at ({8 * \cs + 0.6}, {3.5 * \cs}) {\textcolor{teal!60!black}{teal}: ancestors (and self)};
+  \node[anchor=west, align=left] at ({8 * \cs + 0.6}, {2.2 * \cs}) {(\textcolor{gray}{$d$}): depth $=$ position offset};
+\end{tikzpicture}
+\end{center}
+
+\vfill
+
+\end{frame}
+
+
+\begin{frame}{Where Do the Drafts Come From?}
+
+\vfill
+
+\begin{itemize}
+  \item \textcolor{teal!60!black}{\textbf{Separate draft model}}: a small model of the same family drafts, as in speculative decoding (optionally as a tree)
+  \item \textcolor{orange!80!black}{\textbf{Extra heads on the target}}: the target guesses ahead from its own hidden states, similar to BPD (Medusa, EAGLE, DeepSeek-V3) \citebutton{Cai et al. (2024) \cite{cai2024medusa}}{https://arxiv.org/abs/2401.10774} \citebutton{Li et al. (2024) \cite{li2024eagle}}{https://arxiv.org/abs/2401.15077} \citebutton{DeepSeek-AI (2024) \cite{deepseekai2024v3}}{https://arxiv.org/abs/2412.19437}
+  \item \textcolor{violet!70!black}{\textbf{Draft-free}}: copy n-grams from the prompt, or guess via Jacobi iterations (lookahead decoding) \citebutton{Fu et al. (2024) \cite{fu2024break}}{https://arxiv.org/abs/2402.02057}
+\end{itemize}
+
+\medskip
+
+\begin{center}
+\begin{tikzpicture}[
+    font=\scriptsize,
+    m/.style={rounded corners=1.5pt, inner sep=1.5pt, minimum height=3.4mm, font=\tiny},
+    dm/.style={m, fill=teal!35},
+    hd/.style={m, fill=orange!40},
+    df/.style={m, fill=violet!30},
+  ]
+  % one lane per direction, years on the x-axis (break between 2018 and 2023)
+  \def\ya{0.6} \def\yb{1.35} \def\yc{2.1}
+  \foreach \y in {\ya, \yb, \yc}{ \draw[gray!25] (0, \y) -- (8.3, \y); }
+  \node[anchor=east, violet!70!black] at (-0.1, \ya) {draft-free};
+  \node[anchor=east, orange!80!black] at (-0.1, \yb) {extra heads};
+  \node[anchor=east, teal!60!black] at (-0.1, \yc) {draft model};
+  % axis
+  \draw[thick, gray] (0, 0) -- (1.3, 0);
+  \draw[thick, gray] (1.25, -0.12) -- (1.4, 0.12);
+  \draw[thick, gray] (1.45, -0.12) -- (1.6, 0.12);
+  \draw[->, >=stealth, thick, gray] (1.55, 0) -- (8.4, 0);
+  \foreach \yr/\x in {2018/0.6, 2023/2.8, 2024/5.0, 2025/7.2}{
+    \draw[gray] (\x, -0.08) -- (\x, 0.08);
+    \node[anchor=north, gray] at (\x, -0.1) {\yr};
+  }
+  % draft model
+  \node[dm] at (2.8, {\yc + 0.18}) {speculative decoding};
+  \node[dm] at (2.8, {\yc - 0.18}) {SpecInfer (trees)};
+  % extra heads
+  \node[hd] at (0.6, \yb) {BPD};
+  \node[hd] at (5.0, {\yb + 0.18}) {Medusa, EAGLE};
+  \node[hd] at (5.0, {\yb - 0.18}) {MTP (DeepSeek-V3)};
+  \node[hd] at (7.2, \yb) {EAGLE-3};
+  % draft-free
+  \node[df] at (2.8, \ya) {prompt lookup};
+  \node[df] at (5.0, \ya) {lookahead decoding};
+\end{tikzpicture}
+\end{center}
+
+\vfill
+
+\end{frame}
+
+\begin{frame}{Example Application}
+\vfill
+\centering
+\includegraphics[width=0.5\linewidth]{figure/google_overview.png}\\
+\url{https://research.google/blog/looking-back-at-speculative-decoding/}
+\vfill
+\end{frame}
+
+% ------------------------------------------------------------------------------
+
+
+
+% ------------------------------------------------------------------------------
+
+\begin{frame}{Summary}
+
+\vfill
+
+\begin{itemize}
+  \item Decode is memory-bound
+  \item Solution 1: read fewer bytes per token
+  \item Solution 2: get more tokens out of every byte we read
+\end{itemize}
+
+\vfill
+
+\begin{center}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}lll@{}}
+  \toprule
+  Technique                                  & Saves                               & Same output? \\
+  \midrule
+  KV cache                                   & recomputation                       & \good{yes} \\
+  MQA, GQA                         & cache size and reads                & \bad{no (training)} \\
+  Sliding windows, eviction                  & cache size                          & \bad{no (approx.)} \\
+  Quantization                               & cache size and reads                & \bad{no (approx.)} \\
+  Speculative decoding (+ trees)             & sequential target passes            & \good{yes (exact)} \\  \bottomrule
+\end{tabular}
+\end{center}
+
+\vfill
+
+\end{frame}
+
+
+% TODO: transition slide to the next lecture (as at the end of the previous lectures)
+
+
+% ------------------------------------------------------------------------------
+
+
+\begin{frame}[allowframebreaks,noframenumbering,plain]{References}
+\vfill
+        \tiny
+        \bibliographystyle{plain} %apalike
+        \bibliography{refs-inference}
+\vfill
+\end{frame}
+
+\endlecture
+\end{document}

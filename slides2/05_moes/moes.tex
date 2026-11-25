@@ -1,0 +1,1607 @@
+\documentclass[11pt,compress,t,notes=noshow, xcolor=table]{beamer}
+
+\input{../../style/preamble_new}
+\usepackage{tcolorbox}
+\usepackage{dsfont}
+\usepackage{tikz}
+\usetikzlibrary{decorations.pathreplacing}
+
+
+% Run bibliography entries together instead of breaking after each block
+\setbeamertemplate{bibliography entry title}{}
+\setbeamertemplate{bibliography entry location}{}
+\setbeamertemplate{bibliography entry note}{}
+
+% Numbered labels [1], [2] instead of the little paper icon
+\setbeamertemplate{bibliography item}{\insertbiblabel}
+
+% ToC
+\AtBeginSection[]{
+	\begin{frame}[noframenumbering, plain]
+	\frametitle{Outline}
+	\setcounter{tocdepth}{1}
+	\tableofcontents[currentsection]
+\end{frame}
+}
+
+\title{Deep Learning for NLP II}
+
+\begin{document}
+
+\titlemeta{
+Mixture of Experts and Latent Tokenization
+}{}{
+figure/moes-title.png
+}{
+\item Recap on transformer components
+\item Overview of mixture-of-experts (MoE) language models
+\item Overview of language models with latent tokenization
+}
+
+% ------------------------------------------------------------------------------
+
+
+
+
+\begin{frame}{Recap: Transformer Parameters}
+
+\vfill
+
+\begin{center}
+\begin{tikzpicture}[
+    font=\scriptsize,
+    seg/.style={draw=white, line width=1.5pt},
+    brace/.style={decorate, decoration={brace, amplitude=4pt}, thick},
+  ]
+  % --- parameter counts in millions -------------------------------------------
+  \pgfmathsetmacro{\Nemb}{18.944}  % V * d                   (shared in/out)
+  \pgfmathsetmacro{\Natt}{18.874}  % 6 * 4d^2 + 6 * 8d^2     (enc + dec)
+  \pgfmathsetmacro{\Nffn}{25.166}  % 12 * 8d^2               (enc + dec)
+  \pgfmathsetmacro{\Ntot}{\Nemb + \Natt + \Nffn}
+  % --- geometry ---------------------------------------------------------------
+  \def\W{10}   % total bar width  (cm)
+  \def\H{1.3}  % bar height       (cm)
+  \pgfmathsetmacro{\xA}{\W * \Nemb / \Ntot}
+  \pgfmathsetmacro{\xB}{\xA + \W * \Natt / \Ntot}
+
+  % --- bar segments -----------------------------------------------------------
+  \filldraw[seg, fill=blue!30]   (0,0)   rectangle (\xA,\H);
+  \filldraw[seg, fill=orange!45] (\xA,0) rectangle (\xB,\H);
+  \filldraw[seg, fill=teal!35]   (\xB,0) rectangle (\W,\H);
+
+  % --- labels inside, formulas below ------------------------------------------
+  \foreach \xl/\xr/\name/\N/\formula/\note in {
+      0/\xA/Embeddings/\Nemb/{$V \cdot d$}/{tied input + output},
+      \xA/\xB/Attention/\Natt/{$6 \cdot 4d^2 + 6 \cdot 8d^2$}/{enc.\ self, dec.\ self + cross},
+      \xB/\W/FFNs/\Nffn/{$12 \cdot 8d^2$}/{enc.\ + dec.}%
+  }{
+    \pgfmathsetmacro{\pct}{100 * \N / \Ntot}
+    \node[align=center] at ({(\xl + \xr) / 2}, \H / 2)
+      {\textbf{\name}\\[1pt]
+       \pgfmathprintnumber[fixed, precision=1]{\N}\,M
+       (\pgfmathprintnumber[fixed, precision=0]{\pct}\,\%)};
+    \draw[brace] (\xr - 0.08, -0.12) -- (\xl + 0.08, -0.12)
+      node[midway, below=5pt, align=center]
+      {\formula\\[1pt] {\tiny\color{gray} \note}};
+  }
+
+  % --- total ------------------------------------------------------------------
+  \draw[brace] (0.08, \H + 0.12) -- (\W - 0.08, \H + 0.12)
+    node[midway, above=5pt]
+    {$\approx \pgfmathprintnumber[fixed, precision=1]{\Ntot}$\,M parameters};
+\end{tikzpicture}
+\end{center}
+
+\vfill
+
+\begin{itemize}
+  \item \textbf{FFNs} $=$ largest block: $8d^2$ per layer vs.\ $4d^2$ per attention sub-layer
+  \item \textbf{Embeddings} account for c.\ 30\,\% in the original transformer, much less in large LLMs (why?)
+\end{itemize}
+
+\vfill
+
+
+\end{frame}
+
+
+\begin{frame}{Role of Transformer Components}
+\vfill
+\begin{itemize}
+\item In DL4NLP I, we spent a lot of time discussing the role of the attention sub-layers 
+\item \textbf{However, embeddings and FFNs together account for c.\ 70\,\% of the parameters!}
+\item Today we will revisit these components and examine modern approaches that model them differently:
+\begin{itemize}
+    \item \textbf{Mixture-of-experts (MoE) LMs} modify the FFNs
+\item \textbf{LMs with latent tokenization} modify the embeddings
+\end{itemize}
+\end{itemize}
+\vfill
+\end{frame}
+
+
+
+
+\section{Mixture-of-Experts Language Models}
+
+
+
+\begin{frame}{The Position-Wise Feed-Forward Network}
+ 
+\vfill
+ 
+
+\begin{itemize}
+\item Applied to every position $j$ \textbf{separately}, with \textbf{shared} parameters:
+\begin{align*}
+  \vec h_j               &= f\big(\vec x_j \vec W^{(1)} + \vec b^{(1)}\big)\\
+  \mathrm{FFN}(\vec x_j) &= \vec h_j \vec W^{(2)} + \vec b^{(2)}
+\end{align*}
+\item $\vec x_j \in \mathbb{R}^{d_{model}}$: output of the attention sub-layer at position $j$
+  \item $\vec W^{(1)} \in \mathbb{R}^{d_{model} \times d_{ff}}$, $\vec b^{(1)} \in \mathbb{R}^{d_{ff}}$ (up-projection)
+  \item $\vec W^{(2)} \in \mathbb{R}^{d_{ff} \times d_{model}}$, $\vec b^{(2)} \in \mathbb{R}^{d_{model}}$ (down-projection)
+  \item $f$: element-wise non-linearity (e.g., ReLU)
+  \item Typical $d_{ff}$?
+\end{itemize} 
+ 
+\vfill
+ 
+
+\end{frame}
+
+
+\begin{frame}{FFNs as Key-Value Memories}
+ 
+\vfill
+
+\begin{itemize}
+\item Same form as attention ($\vec o = \sum_{j'} \alpha_{j'} \vec v_{j'}$), but keys and values are \textbf{trained parameters}, not computed from the tokens, and $f$ replaces the softmax (no normalization)
+\item Ignoring biases, read $\vec W^{(1)}$ \org{by columns} and $\vec W^{(2)}$ \blu{by rows}:
+ 
+\small
+\vspace{-4mm}
+\begin{align*}
+  \vec h_j &= f\big(\vec x_j \vec W^{(1)}\big)
+            = f\Big(\vec x_j \begin{bmatrix} \org{\vec k_1} & \cdots & \org{\vec k_{d_{ff}}} \end{bmatrix}\Big)
+            = \Big(f\big(\vec x_j \org{\vec k_1}\big), \ldots, f\big(\vec x_j \org{\vec k_{d_{ff}}}\big)\Big)\\[2pt]
+  \mathrm{FFN}(\vec x_j) &= \vec h_j \vec W^{(2)}
+            = \big(h_{j,1}, \ldots, h_{j,d_{ff}}\big)
+              \begin{bmatrix} \blu{\vec v_1} \\ \vdots \\ \blu{\vec v_{d_{ff}}} \end{bmatrix}
+            = \sum_{i=1}^{d_{ff}} h_{j,i}\, \blu{\vec v_i}
+\end{align*}
+\end{itemize}
+ 
+ 
+\vfill
+ 
+\end{frame}
+
+
+\begin{frame}{FFNs as Key-Value Memories (Continued)}
+
+\vfill
+
+\begin{itemize}
+  \item \textbf{Key} \org{$\vec k_i$} (column $i$ of $\vec W^{(1)}$): detects a pattern in the input
+  \item \textbf{Memory coefficient} $h_{j,i} = f(\vec x_j \org{\vec k_i})$: how strongly $\vec x_j$ matches key $i$
+  \item \textbf{Value} \blu{$\vec v_i$} (row $i$ of $\vec W^{(2)}$): what memory $i$ adds to the output
+  \item $d_{ff}$ memories per layer (2048 in Transformer base)
+     
+\end{itemize}
+\medskip
+\medskip
+\centering
+
+\begin{tikzpicture}[
+    font=\scriptsize,
+    unit/.style={circle, draw, inner sep=0pt, minimum size=2.6mm},
+    io/.style={unit, fill=white},
+    hid/.style={unit, fill=teal!35},
+    conn/.style={draw=gray!35, line width=0.3pt},
+    key/.style={draw=orange, line width=1pt},
+    val/.style={draw=blue, line width=1pt},
+    lab/.style={anchor=north, align=center, inner sep=1pt},
+  ]
+  \def\mem{3} % which memory i to highlight
+  % --- units ------------------------------------------------------------------
+  \foreach \n in {1,...,4}{
+    \node[io]  (in\n)  at (0,   {(2.5 - \n) * 0.5}) {};
+    \node[io]  (out\n) at (3.0, {(2.5 - \n) * 0.5}) {};
+  }
+  \foreach \k in {1,...,8}{
+    \node[hid] (h\k)   at (1.5, {(4.5 - \k) * 0.34}) {};
+  }
+  % --- connections: all in gray, memory i on top in color -----------------------
+  \foreach \n in {1,...,4}{
+    \foreach \k in {1,...,8}{
+      \draw[conn] (in\n) -- (h\k);
+      \draw[conn] (h\k) -- (out\n);
+    }
+    \draw[key] (in\n) -- (h\mem);
+    \draw[val] (h\mem) -- (out\n);
+  }
+  \node[hid, draw, line width=1pt] at (h\mem) {};
+  % --- labels -------------------------------------------------------------------
+  \node[anchor=south, orange] at (0.7, 1.35) {key $\vec k_i$};
+  \node[anchor=south, blue]   at (2.3, 1.35) {value $\vec v_i$};
+  \node[anchor=south]         at (1.5, 1.35) {$i$};
+  \node[lab] at (0,   -1.4) {$\vec x_j$\\ {\tiny $d_{model}$}};
+  \node[lab] at (1.5, -1.4) {$\vec h_j$\\ {\tiny $d_{ff}$}};
+  \node[lab] at (3.0, -1.4) {$\mathrm{FFN}(\vec x_j)$\\ {\tiny $d_{model}$}};
+\end{tikzpicture}
+
+\vfill
+
+\end{frame}
+
+
+
+\begin{frame}{What Do the Memories Store?}
+ 
+\vfill
+ 
+\begin{itemize}
+  \item \textbf{Keys} detect human-interpretable patterns in the input prefix (e.g., prefix is about TV shows)
+  \item \textbf{Values} favor tokens that tend to follow the key's pattern
+  \item Per token, \textbf{only 10--50\,\% of the memories in a layer are active}
+\end{itemize}
+ 
+\medskip
+\medskip
+
+ 
+{\centering
+  \includegraphics[width=0.9\textwidth]{figure/geva2021.png}\\
+  \citebutton{Geva et al. (2021) \cite{geva-etal-2021-transformer}}{https://aclanthology.org/2021.emnlp-main.446/}\par}
+ 
+\vfill
+ 
+\end{frame}
+
+\begin{frame}
+\vfill
+\medskip
+\medskip
+\centering\LARGE\bfseries Most memories are inactive per token, so can we avoid computing all of them?
+\vfill
+\end{frame}
+
+
+
+\begin{frame}{From One FFN to Many Experts}
+ 
+\vfill
+ 
+\begin{itemize}
+  \item Group the $d_{ff}$ memories into $E$ blocks $\mathcal{I}_1, \ldots, \mathcal{I}_E$
+  \item Split $\vec W^{(1)}$ by columns into $\vec W^{(1)}_e$ and $\vec W^{(2)}$ by rows into $\vec W^{(2)}_e$
+  \item One big FFN can be written as a sum of $E$ small FFNs (\textbf{experts}):
+\[
+  \mathrm{FFN}(\vec x_j)
+  = \sum_{i=1}^{d_{ff}} h_{j,i}\, \vec v_i
+  = \sum_{e=1}^{E} \sum_{i \in \mathcal{I}_e} h_{j,i}\, \vec v_i
+  = \sum_{e=1}^{E} \underbrace{f\big(\vec x_j \vec W^{(1)}_e\big)\, \vec W^{(2)}_e}_{\mathrm{FFN}_e(\vec x_j)}
+\]
+\end{itemize}
+ 
+\medskip
+
+ 
+% Block e of W^(1) (columns), of h_j (entries I_e) and of W^(2) (rows) form expert e.
+% Colors match the expert colors of the earlier split figure (E = 4).
+\begin{center}
+\begin{tikzpicture}[font=\scriptsize]
+  \def\cA{teal!45} \def\cB{violet!40} \def\cC{olive!45} \def\cD{cyan!35}
+  % x_j (row vector, length d_model)
+  \filldraw[fill=white] (0, -0.1) rectangle (0.8, 0.1);
+  \node[anchor=north] at (0.4, -0.5) {$\vec x_j$};
+  % W^(1): d_model x d_ff, split into column blocks
+  \foreach \e/\c in {1/\cA, 2/\cB, 3/\cC, 4/\cD}{
+    \filldraw[fill=\c, draw=white, line width=0.8pt] ({1.1 + (\e - 1) * 0.5}, -0.4) rectangle ++(0.5, 0.8);
+  }
+  \draw (1.1, -0.4) rectangle (3.1, 0.4);
+  \node[anchor=south] at (1.35, 0.4) {$\vec W^{(1)}_1$};
+  \node[anchor=south] at (2.1, 0.4) {$\cdots$};
+  \node[anchor=north] at (2.1, -0.5) {$\vec W^{(1)}$};
+  % f
+  \draw[->, >=stealth, thick] (3.3, 0) -- node[above] {$f$} (3.9, 0);
+  % h_j (row vector, length d_ff), split into the index blocks I_e
+  \foreach \e/\c in {1/\cA, 2/\cB, 3/\cC, 4/\cD}{
+    \filldraw[fill=\c, draw=white, line width=0.8pt] ({4.1 + (\e - 1) * 0.5}, -0.1) rectangle ++(0.5, 0.2);
+    \node[anchor=south] at ({4.35 + (\e - 1) * 0.5}, 0.1) {$\mathcal{I}_{\e}$};
+  }
+  \draw (4.1, -0.1) rectangle (6.1, 0.1);
+  \node[anchor=north] at (5.1, -0.5) {$\vec h_j$};
+  % W^(2): d_ff x d_model, split into row blocks
+  \foreach \e/\c in {1/\cA, 2/\cB, 3/\cC, 4/\cD}{
+    \filldraw[fill=\c, draw=white, line width=0.8pt] (6.4, {1.0 - \e * 0.5}) rectangle ++(0.8, 0.5);
+  }
+  \draw (6.4, -1.0) rectangle (7.2, 1.0);
+  \node[anchor=west] at (7.2, 0.75) {$\vec W^{(2)}_1$};
+  \node[anchor=west] at (7.25, 0.1) {$\vdots$};
+  \node[anchor=north] at (6.8, -1.0) {$\vec W^{(2)}$};
+  % output
+  \node at (7.95, 0) {$=$};
+  \filldraw[fill=white] (8.2, -0.1) rectangle (9.0, 0.1);
+  \node[anchor=north] at (8.6, -0.5) {$\mathrm{FFN}(\vec x_j)$};
+\end{tikzpicture}
+\end{center}
+ 
+\vfill
+ 
+\end{frame}
+
+
+
+
+\begin{frame}{Sparse Experts}
+ 
+\vfill
+
+\begin{itemize}
+  \item Sparse version: per token, compute only a subset $\mathcal{S}_j$ of $k \ll E$ experts,
+        $\mathrm{MoE}(\vec x_j) = \sum_{e \in \mathcal{S}_j} \mathrm{FFN}_e(\vec x_j)$
+  \item In the sparse version, we only use $k/E$ of the FFN compute
+  \item Open question: how to pick $\mathcal{S}_j$ without computing all experts first?
+\end{itemize}
+
+
+\medskip
+\medskip
+
+
+ 
+\begin{center}
+\begin{tikzpicture}[
+    font=\scriptsize,
+    unit/.style={circle, draw, inner sep=0pt, minimum size=2.4mm},
+    conn/.style={draw=gray!45, line width=0.3pt},
+    expert/.style={draw, rounded corners=2pt, minimum width=1.3cm, minimum height=5mm},
+    off/.style={dashed, fill opacity=0.3, text opacity=0.4, draw opacity=0.5},
+    flow/.style={->, >=stealth, thick},
+  ]
+  % --- left: dense FFN, hidden units colored by block ---------------------------
+  \foreach \n in {1,2,3}{
+    \node[unit] (in\n)  at (0,   {(2 - \n) * 0.5}) {};
+    \node[unit] (out\n) at (2.4, {(2 - \n) * 0.5}) {};
+  }
+  \foreach \k/\c in {1/teal!45, 2/teal!45, 3/violet!40, 4/violet!40,
+                     5/olive!45, 6/olive!45, 7/cyan!35, 8/cyan!35}{
+    \node[unit, fill=\c] (h\k) at (1.2, {(4.5 - \k) * 0.26}) {};
+  }
+  \foreach \n in {1,2,3}{
+    \foreach \k in {1,...,8}{
+      \draw[conn] (in\n) -- (h\k);
+      \draw[conn] (h\k) -- (out\n);
+    }
+  }
+  \node[anchor=south] at (1.2, 1.2) {dense FFN: $d_{ff}$ memories};
+ 
+  % --- arrow ----------------------------------------------------------------------
+  \node at (3.35, 0) {\Large$\Rightarrow$};
+ 
+  % --- right: E = 4 experts, k = 2 computed ------------------------------------------
+  \node[vec, minimum height=8mm] (x) at (4.4, 0) {$\vec x_j$};
+  \foreach \e/\c/\y/\st in {1/teal!45/0.9/, 2/violet!40/0.3/off, 3/olive!45/-0.3/, 4/cyan!35/-0.9/off}{
+    \node[expert, fill=\c, \st] (e\e) at (6.0, \y) {$\mathrm{FFN}_{\e}$};
+  }
+  \node[circle, draw, inner sep=1pt] (sum) at (7.6, 0) {$+$};
+  \node[vec, minimum height=8mm] (y) at (8.9, 0) {$\mathrm{MoE}(\vec x_j)$};
+  \foreach \e in {1,3}{
+    \draw[flow] (x.east) -- (e\e.west);
+    \draw[flow] (e\e.east) -- (sum);
+  }
+  \foreach \e in {2,4}{
+    \draw[flow, gray!50, dashed] (x.east) -- (e\e.west);
+  }
+  \draw[flow] (sum) -- (y);
+  \node[anchor=south] at (6.0, 1.2) {$E = 4$ experts, $k = 2$ computed};
+\end{tikzpicture}
+\end{center}
+ 
+\vfill
+ 
+\end{frame}
+
+
+
+% ------------------------------------------------------------------------------
+
+\begin{frame}{The Sparse MoE Layer}
+
+\vfill
+
+\begin{itemize}
+  \item \textbf{Router}: one linear sub-layer per MoE layer, $\vec W^{(r)} \in \mathbb{R}^{d_{model} \times E}$,
+        with logits $\vec r_j = \vec x_j \vec W^{(r)} \in \mathbb{R}^{E}$
+  \item \textbf{Top-$k$ selection}: $\mathcal{S}_j$ = the $k$ experts with the largest logits
+  \item \textbf{Gates} (e.g., softmax): $g_{j,e} = \exp(r_{j,e}) \big/ \sum_{e' \in \mathcal{S}_j} \exp(r_{j,e'})$
+  \item \textbf{Output}: \;
+        $\mathrm{MoE}(\vec x_j) = \sum_{e \in \mathcal{S}_j} g_{j,e}\, \mathrm{FFN}_e(\vec x_j)$
+  \item The choice of $\mathcal{S}_j$ is discrete, but the gates are differentiable
+\end{itemize}
+
+\vfill
+
+\begin{center}
+\begin{tikzpicture}[
+    font=\scriptsize,
+    expert/.style={draw, rounded corners=1.5pt, minimum width=1.2cm, minimum height=3.2mm, inner sep=1pt},
+    off/.style={draw opacity=0.35, text opacity=0.35, fill=gray!8},
+    flow/.style={->, >=stealth, thick},
+  ]
+  % input and router
+  \node[vec, minimum height=8mm] (x) at (0, 0) {$\vec x_j$};
+  \node[draw, rounded corners=2pt, minimum height=6mm, align=center] (router) at (1.5, 0) {router\\$\vec W^{(r)}$};
+  \draw[flow] (x) -- (router);
+  % logits as a small bar chart above the router
+  \foreach \e/\h in {1/0.25, 2/0.45, 3/0.80, 4/0.20, 5/0.35, 6/0.65, 7/0.15, 8/0.30}{
+    \fill[gray!35] ({0.95 + 0.14*\e}, 0.6) rectangle ++(0.1, \h);
+  }
+  \fill[teal!60]   ({0.95 + 0.14*3}, 0.6) rectangle ++(0.1, 0.80);
+  \fill[violet!55] ({0.95 + 0.14*6}, 0.6) rectangle ++(0.1, 0.65);
+  \node[anchor=south] at (1.6, 1.42) {logits $\vec r_j$, top-$2$};
+  % experts
+  \foreach \e in {1,...,8}{
+    \node[expert, off] (e\e) at (3.7, {(4.5 - \e) * 0.4}) {$\mathrm{FFN}_{\e}$};
+  }
+  \node[expert, fill=teal!45]   at (e3) {$\mathrm{FFN}_{3}$};
+  \node[expert, fill=violet!40] at (e6) {$\mathrm{FFN}_{6}$};
+  % dispatch, combine, output
+  \draw[flow] (router.east) -- (e3.west);
+  \draw[flow] (router.east) -- (e6.west);
+  \node[circle, draw, inner sep=1pt] (sum) at (5.6, 0) {$+$};
+  \draw[flow] (e3.east) -- (sum);
+  \draw[flow] (e6.east) -- (sum);
+  \node[anchor=south west, inner sep=1pt] at (4.45, 0.75) {$g_{j,3} = 0.6$};
+  \node[anchor=north west, inner sep=1pt] at (4.45, -0.75) {$g_{j,6} = 0.4$};
+  \node[vec, minimum height=8mm] (y) at (7.0, 0) {$\mathrm{MoE}(\vec x_j)$};
+  \draw[flow] (sum) -- (y);
+\end{tikzpicture}
+\end{center}
+
+\vfill
+
+\end{frame}
+
+
+
+% ------------------------------------------------------------------------------
+% Backpropagation through top-k routing -- goes right after "The Sparse MoE Layer".
+% Same layout and colors as that slide's figure; red dashed arrows = gradients.
+% ------------------------------------------------------------------------------
+
+% ------------------------------------------------------------------------------
+% Backpropagation through top-k routing -- goes right after "The Sparse MoE Layer".
+% Same layout and colors as that slide's figure; red dashed arrows = gradients.
+% ------------------------------------------------------------------------------
+
+\begin{frame}{Backpropagation Through Top-$k$ Routing}
+
+\vfill
+
+\begin{itemize}
+  \item In each pass, $\mathcal{S}_j$ is simply fixed (cf.\ winner in max-pooling)
+  \item Selected experts get gradients, and their router logit is updated by
+        {\small \[
+          \Delta r_{j,e} = -\eta\, \frac{\partial \mathcal{L}}{\partial r_{j,e}}
+          = \eta\, g_{j,e}\;
+            \underbrace{\big(\mathrm{FFN}_e(\vec x_j) - \mathrm{MoE}(\vec x_j)\big)}_{\text{direction toward expert } e}
+            \cdot
+            \underbrace{\Big(-\frac{\partial \mathcal{L}}{\partial\, \mathrm{MoE}(\vec x_j)}\Big)}_{\text{direction the loss wants}}
+        \] }
+  \item $r_{j,e}$ grows if the two directions agree (dot product $> 0$), else shrinks
+  \item Unselected experts and logits get no gradient
+\end{itemize}
+
+
+\begin{center}
+\begin{tikzpicture}[
+    font=\scriptsize,
+    expert/.style={draw, rounded corners=1.5pt, minimum width=1.2cm, minimum height=3.2mm, inner sep=1pt},
+    off/.style={draw opacity=0.35, text opacity=0.35, fill=gray!8},
+    fwd/.style={->, >=stealth, gray!60},
+    grad/.style={->, >=stealth, red!75!black, thick, dashed},
+  ]
+  % ---- forward pass (as on the previous slide, drawn in gray) ----------------
+  \node[vec, minimum height=8mm] (x) at (0, 0) {$\vec x_j$};
+  \node[draw, rounded corners=2pt, minimum height=6mm, align=center] (router) at (1.5, 0) {router\\$\vec W^{(r)}$};
+  \draw[fwd] (x) -- (router);
+  \foreach \e/\h in {1/0.25, 2/0.45, 3/0.80, 4/0.20, 5/0.35, 6/0.65, 7/0.15, 8/0.30}{
+    \fill[gray!25] ({0.95 + 0.14*\e}, 0.5) rectangle ++(0.1, \h);
+  }
+  \fill[teal!60]   ({0.95 + 0.14*3}, 0.5) rectangle ++(0.1, 0.80);
+  \fill[violet!55] ({0.95 + 0.14*6}, 0.5) rectangle ++(0.1, 0.65);
+  \foreach \e in {1,...,8}{
+    \node[expert, off] (e\e) at (3.7, {(4.5 - \e) * 0.3}) {$\mathrm{FFN}_{\e}$};
+  }
+  \node[expert, fill=teal!45]   at (e3) {$\mathrm{FFN}_{3}$};
+  \node[expert, fill=violet!40] at (e6) {$\mathrm{FFN}_{6}$};
+  \draw[fwd] (router.east) -- (e3.west);
+  \draw[fwd] (router.east) -- (e6.west);
+  \node[circle, draw, inner sep=1pt] (sum) at (5.6, 0) {$+$};
+  \draw[fwd] (e3.east) -- (sum);
+  \draw[fwd] (e6.east) -- (sum);
+  \node[vec, minimum height=8mm] (y) at (7.0, 0) {$\mathrm{MoE}(\vec x_j)$};
+  \draw[fwd] (sum) -- (y);
+
+  % ---- backward pass ------------------------------------------------------------
+  % from the loss into the output and the sum
+  \node[red!75!black, anchor=south] at (7.0, 0.4) {$\partial \mathcal{L} / \partial\, \mathrm{MoE}(\vec x_j)$};
+  \draw[grad] ([yshift=-1.5mm]y.west) -- ([yshift=-1.5mm]sum.east);
+  % into the selected experts (their weights get updated)
+  \draw[grad] ([yshift=-0.5mm]sum.north west) to[bend right=12] ([yshift=-1mm]e3.east);
+  \draw[grad] ([yshift=0.5mm]sum.south west) to[bend left=12] ([yshift=1mm]e6.east);
+  % into the router, through the gates g_{j,3} and g_{j,6}
+  \draw[grad] (sum.north) to[out=90, in=0] (4.4, 1.55) -- node[above, inner sep=1pt] {via $g_{j,3},\, g_{j,6}$} (2.95, 1.55) to[out=180, in=60] (1.95, 1.35);
+  % unselected experts: no gradient
+  \node[gray, anchor=west] at (4.35, -0.95) {no gradient};
+  \node[gray, anchor=east, align=right] at (0.85, 0.9) {other logits:\\no gradient};
+\end{tikzpicture}
+\end{center}
+
+\vfill
+
+\end{frame}
+% ------------------------------------------------------------------------------
+
+\begin{frame}{MoE Layers in the Transformer}
+
+\vfill
+
+\begin{itemize}
+  \item An MoE layer replaces the FFN sub-layer (attention, normalization and embeddings stay dense)
+  \item Every MoE layer has its own router and experts $\rightarrow$ routing is decided \textbf{per token and per layer}
+  \item Which layers become MoE layers is a design choice
+\end{itemize}
+
+\vfill
+
+\begin{center}
+\begin{tikzpicture}[
+    font=\scriptsize,
+    cell/.style={draw, minimum width=0.9cm, minimum height=3.4mm, inner sep=0pt},
+    attn/.style={cell, fill=white},
+    dense/.style={cell, fill=gray!30},
+    moe/.style={cell, fill=teal!45},
+  ]
+  % one column per layer pattern; layers stacked bottom to top
+  \foreach \col/\pattern/\title/\models in {
+      0/{1,1,1,1,1,1,1,1}/{every layer}/{Mixtral, Qwen3},
+      3.4/{0,1,0,1,0,1,0,1}/{every other layer}/{GShard, Llama 4 Maverick},
+      6.8/{0,0,1,1,1,1,1,1}/{dense first layers}/{DeepSeek-V3, Kimi K2}%
+  }{
+    \foreach \m [count=\l] in \pattern {
+      \node[attn] at (\col, {(\l - 1) * 0.42}) {Attn};
+      \ifnum\m=1
+        \node[moe]   at ({\col + 0.9}, {(\l - 1) * 0.42}) {MoE};
+      \else
+        \node[dense] at ({\col + 0.9}, {(\l - 1) * 0.42}) {FFN};
+      \fi
+    }
+    \node[anchor=north, align=center] at ({\col + 0.45}, -0.3) {\textbf{\title}\\ \models};
+  }
+\end{tikzpicture}
+\end{center}
+
+\vfill
+
+\end{frame}
+
+% ------------------------------------------------------------------------------
+
+\begin{frame}{Total vs.\ Active Parameters}
+
+\vfill
+
+\begin{itemize}
+  \item \textbf{Memory} scales with \textbf{total} parameters: all experts must be stored
+  \item \textbf{Compute} per token scales with the \textbf{active} parameters: only $k$ experts are evaluated
+  \item Example: Mixtral 8x7B ($E = 8$, $k = 2$, 32 layers, $d_{model} = 4096$, experts with $d_{ff} = 14336$)
+  \item ``8x7B'' is not 56B: attention and embeddings exist only once
+\end{itemize}
+
+\vfill
+
+\begin{center}
+\begin{tikzpicture}[font=\scriptsize]
+  % scale: 46.7B parameters -> 8.4 cm
+  \def\s{0.18}
+  \pgfmathsetmacro{\shared}{1.61 * \s}
+  \pgfmathsetmacro{\expert}{5.64 * \s}
+  % stored
+  \node[anchor=east, align=right] at (-0.15, 0.9) {stored\\(memory)};
+  \fill[gray!35] (0, 0.65) rectangle (\shared, 1.15);
+  \foreach \e in {1,...,8}{
+    \filldraw[fill=teal!35, draw=white, line width=0.8pt]
+      ({\shared + (\e - 1) * \expert}, 0.65) rectangle ++(\expert, 0.5);
+  }
+  \node[anchor=west] at ({\shared + 8 * \expert + 0.1}, 0.9) {46.7B};
+  % active
+  \node[anchor=east, align=right] at (-0.15, 0) {computed\\per token};
+  \fill[gray!35] (0, -0.25) rectangle (\shared, 0.25);
+  \foreach \e in {1,2}{
+    \filldraw[fill=teal!35, draw=white, line width=0.8pt]
+      ({\shared + (\e - 1) * \expert}, -0.25) rectangle ++(\expert, 0.5);
+  }
+  \node[anchor=west] at ({\shared + 2 * \expert + 0.1}, 0) {12.9B};
+  % legend
+  \fill[gray!35] (0, -0.75) rectangle ++(0.3, 0.2);
+  \node[anchor=west] at (0.35, -0.65) {attention, embeddings, routers: 1.6B};
+  \fill[teal!35] (0, -1.07) rectangle ++(0.3, 0.2);
+  \node[anchor=west] at (0.35, -0.97) {one expert in all 32 layers: 5.6B};
+\end{tikzpicture}
+\end{center}
+
+\vfill
+
+\end{frame}
+
+
+
+\begin{frame}{Systems View: Memory and Communication}
+
+\vfill
+
+\begin{itemize}
+  \item \textbf{Memory}: all $E$ experts must be stored, but each token uses only $k$
+  \item \textbf{Expert parallelism}: experts sit on different devices, with tokens traveling to their experts and back (all-to-all communication)
+  \item MoEs suit workloads with \textbf{large batches}
+\end{itemize}
+
+\vfill
+
+\begin{center}
+\begin{tikzpicture}[
+    font=\scriptsize,
+    dev/.style={draw, rounded corners=2pt, minimum width=1.9cm, minimum height=0.7cm, fill=gray!6},
+    expert/.style={draw, rounded corners=1pt, minimum width=7mm, minimum height=3.2mm, inner sep=0pt},
+    tok/.style={circle, minimum size=2.4mm, inner sep=0pt},
+    flow/.style={->, >=stealth, line width=0.6pt, gray},
+  ]
+  \useasboundingbox (-1.3, -0.72) rectangle (7.7, 1.5);
+  % 4 devices with 2 experts each
+  \foreach \d/\ca/\cb in {1/teal!45/violet!40, 2/olive!45/cyan!35, 3/orange!40/red!30, 4/blue!30/green!35}{
+    \pgfmathsetmacro{\x}{(\d - 1) * 2.25}
+    \node[dev] (dev\d) at (\x, 0) {};
+    \node[expert, fill=\ca] (ea\d) at ({\x - 0.42}, 0) {};
+    \node[expert, fill=\cb] (eb\d) at ({\x + 0.42}, 0) {};
+    \node[anchor=north] at (dev\d.south) {device \d};
+  }
+  % the tokens currently on device 1, colored by the expert the router chose
+  \foreach \t/\c/\target in {1/teal!60/ea1, 2/olive!60/ea2, 3/cyan!60/eb2, 4/red!45/eb3, 5/cyan!60/eb2, 6/green!50/eb4}{
+    \node[tok, fill=\c] (t\t) at ({-0.75 + (\t - 1) * 0.3}, 1.0) {};
+    \draw[flow] (t\t.south) -- (\target.north);
+  }
+  \node[anchor=south west, inner sep=1pt] at (-0.9, 1.15) {tokens on device 1, sent to their experts (all-to-all)};
+\end{tikzpicture}
+\end{center}
+
+\vfill
+
+\end{frame}
+
+
+% ------------------------------------------------------------------------------
+
+
+
+% ==============================================================================
+
+% ------------------------------------------------------------------------------
+
+\begin{frame}{Load Imbalance and Expert Capacity}
+
+\vfill
+
+\begin{itemize}
+  \item Routing tends to \textbf{collapse}: experts picked early are trained more, and are then picked even more
+  \item Imbalance hurts twice: rarely used experts waste parameters, and overloaded experts slow down the whole batch
+  \item Switch Transformer: fixed \textbf{capacity} $C$ per expert $\rightarrow$
+        overflowing tokens are \textbf{dropped} and passed on by the residual connection
+  \item \textbf{Dropless routing}: many recent MoE LLMs avoid dropping (e.g., DeepSeek-V3), using kernels for variable-sized expert batches
+\end{itemize}
+
+\vfill
+
+\begin{center}
+\begin{tikzpicture}[
+    font=\scriptsize,
+    slot/.style={draw, minimum width=8mm, minimum height=3.2mm, inner sep=0pt},
+    tok/.style={circle, fill=teal!60, minimum size=2.2mm, inner sep=0pt},
+    drop/.style={circle, draw=red!70, fill=red!15, minimum size=2.2mm, inner sep=0pt},
+  ]
+  % 4 experts, capacity C = 3 slots each; number of routed tokens: 5, 3, 3, 1
+  \foreach \e/\n in {1/5, 2/3, 3/3, 4/1}{
+    \pgfmathsetmacro{\x}{(\e - 1) * 1.7}
+    \foreach \s in {1,2,3}{
+      \node[slot, fill=gray!12] (s\e\s) at (\x, {(\s - 1) * 0.34}) {};
+    }
+    \node[anchor=north] at (\x, -0.25) {$\mathrm{FFN}_{\e}$};
+    \foreach \t in {1,...,\n}{
+      \ifnum\t<4
+        \node[tok] at (\x, {(\t - 1) * 0.34}) {};
+      \else
+        \node[drop] (d\t) at (\x, {(\t - 1) * 0.34 + 0.12}) {};
+        \draw[red!70, thick] ([shift={(-1pt,-1pt)}]d\t.center) -- ([shift={(1pt,1pt)}]d\t.center);
+        \draw[red!70, thick] ([shift={(-1pt,1pt)}]d\t.center) -- ([shift={(1pt,-1pt)}]d\t.center);
+      \fi
+    }
+  }
+  % annotations
+  \node[red!70, anchor=west] at (0.55, 1.3) {dropped};
+  \node[gray, anchor=south] at (5.1, 0.85) {unused slots};
+  \draw (-0.52, -0.17) -- (-0.6, -0.17) -- (-0.6, 0.85) -- (-0.52, 0.85);
+  \node[anchor=east] at (-0.6, 0.34) {$C = 3$};
+\end{tikzpicture}
+\end{center}
+
+\vfill
+
+\end{frame}
+
+% ------------------------------------------------------------------------------
+
+\begin{frame}{Auxiliary Load-Balancing Loss}
+
+\vfill
+
+\begin{itemize}
+  \item Add a balancing term to the training loss:
+        \[
+          \mathcal{L}_{aux} = \alpha \cdot E \cdot \sum_{e=1}^{E} f_e\, P_e
+        \]
+  \item $f_e = \frac{1}{kT} \sum_j \mathds{1}[e \in \mathcal{S}_j]$: share of routed tokens (not differentiable)
+  \item $P_e = \frac{1}{T} \sum_j \mathrm{softmax}(\vec r_j)_e$: mean router probability (differentiable)
+  \item Smallest when routing is uniform
+\end{itemize}
+
+\vfill
+
+\begin{center}
+\begin{tikzpicture}[font=\scriptsize]
+  \foreach \ox/\vals/\title in {0/{0.7,0.1,0.1,0.1}/{collapsing: $\mathcal{L}_{aux} / \alpha = 2.08$},
+                                5/{0.25,0.25,0.25,0.25}/{balanced: $\mathcal{L}_{aux} / \alpha = 1$}}{
+    \foreach \v [count=\e] in \vals {
+      \fill[teal!45] ({\ox + (\e - 1) * 0.55}, 0) rectangle ++(0.4, {1.6 * \v});
+      \node[anchor=north] at ({\ox + (\e - 1) * 0.55 + 0.2}, 0) {\e};
+    }
+    \draw ({\ox - 0.1}, 0) -- ({\ox + 2.25}, 0);
+    \draw[gray, dashed] ({\ox - 0.1}, 0.4) -- ({\ox + 2.25}, 0.4) node[right] {$1/E$};
+    \node[anchor=south] at ({\ox + 1.05}, 1.2) {\title};
+  }
+  \node[gray, anchor=north] at (3.6, -0.35) {load $f_e$ per expert ($E = 4$, $k = 1$, assuming $P_e = f_e$)};
+\end{tikzpicture}
+\end{center}
+
+\vfill
+
+\end{frame}
+
+% ------------------------------------------------------------------------------
+
+\begin{frame}{Auxiliary-Loss-Free Load Balancing}
+
+\vfill
+
+\begin{itemize}
+  \item Steer the selection with a \textbf{per-expert bias} $b_e$ \citebutton{Wang et al. (2024) \cite{wang2024auxfree}}{https://arxiv.org/abs/2408.15664}
+  \item With router scores $s_{j,e} := \sigma(r_{j,e})$ (sigmoid of the logits), the bias enters the selection only:
+        \[
+          \mathcal{S}_j = \mathrm{TopK}_e\big(s_{j,e} + b_e\big), \qquad
+          g_{j,e} = \frac{s_{j,e}}{\sum_{e' \in \mathcal{S}_j} s_{j,e'}}
+        \]
+  \item After each step: $b_e \leftarrow b_e - \gamma$ if expert $e$ was overloaded, $b_e + \gamma$ if underloaded
+  \item No balancing gradients interfere with the LM loss
+\end{itemize}
+
+\vfill
+
+\begin{center}
+\begin{tikzpicture}[
+    font=\scriptsize,
+    box/.style={draw, rounded corners=2pt, minimum height=5mm, inner sep=3pt, align=center},
+    flow/.style={->, >=stealth, thick},
+  ]
+  \node[box] (s)    at (0, 0)      {scores $s_{j,e}$};
+  \node[circle, draw, inner sep=1pt] (add) at (1.7, 0) {$+$};
+  \node[box, fill=orange!25] (b) at (1.7, -1.0) {bias $b_e$};
+  \node[box] (topk) at (3.2, 0)    {top-$k$};
+  \node[box] (exp)  at (5.4, 0)    {experts in $\mathcal{S}_j$};
+  \node[box] (gate) at (5.4, 0.95) {gates $g_{j,e}$ (no bias)};
+  \node[box] (load) at (5.4, -1.0) {load per expert};
+  \draw[flow] (s) -- (add);
+  \draw[flow] (b) -- (add);
+  \draw[flow] (add) -- (topk);
+  \draw[flow] (topk) -- (exp);
+  \draw[flow] (topk) |- (gate);
+  \draw[flow] (s.north) |- ([yshift=1.5mm]gate.west);
+  \draw[flow] (exp) -- (load);
+  \draw[flow, orange!80!black] (load) -- node[above] {$\pm\gamma$ per step} (b);
+\end{tikzpicture}
+\end{center}
+
+\vfill
+
+\end{frame}
+
+% ------------------------------------------------------------------------------
+
+% PAPER FIGURE: DeepSeekMoE (Dai et al., 2024), Figure 2 -- panels (a) conventional
+% top-2 routing, (b) fine-grained segmentation, (c) shared expert isolation.
+% Save as figure/deepseekmoe-fig2.png
+\begin{frame}{Fine-Grained and Shared Experts}
+
+\vfill
+
+\begin{itemize}
+  \item \textbf{Fine-grained experts}: split each expert into $m$ smaller ones and activate $m k$ of them $\rightarrow$ same parameters and compute as before
+  \item Many more combinations: 
+  \begin{itemize}
+  \item 16 experts with top-2 give $\binom{16}{2} = 120$
+  \item Split into 64 with top-8: $\binom{64}{8} \approx 4.4 \cdot 10^{9}$
+  \end{itemize} 
+  \item \textbf{Shared experts} are always active and store common knowledge, so the routed experts can specialize
+\end{itemize}
+
+
+ \centering
+  \includegraphics[width=0.7\textwidth]{figure/shared.png}\\
+  \citebutton{Dai et al. (2024) \cite{dai-etal-2024-deepseekmoe}}{https://aclanthology.org/2024.acl-long.70/}
+
+\vfill
+
+\end{frame}
+
+
+\begin{frame}{Upcycling: From Dense to MoE}
+ 
+\vfill
+ 
+\begin{itemize}
+  \item Start from a trained dense model:
+  \begin{itemize}
+  \item Copy attention, norms and embeddings
+  \item Make every expert a \textbf{copy of the dense FFN}
+  \item Only the router is new
+  \end{itemize}
+  \item With gates that sum to one, the new layer first computes exactly the old FFN:
+        $\sum_{e \in \mathcal{S}_j} g_{j,e}\, \mathrm{FFN}(\vec x_j) = \mathrm{FFN}(\vec x_j)$
+  \item Builds on the dense training: with c.\ 50\,\% extra compute, upcycled T5 models clearly beat dense ones \citebutton{Komatsuzaki et al. (2023) \cite{komatsuzaki2023upcycling}}{https://arxiv.org/abs/2212.05055}
+\end{itemize}
+ 
+ 
+\begin{center}
+\begin{tikzpicture}[
+    font=\scriptsize,
+    blk/.style={draw, rounded corners=2pt, minimum height=5mm, inner sep=2pt},
+    attn/.style={blk, fill=gray!20, minimum width=1.6cm},
+    ffn/.style={blk, fill=teal!45},
+    new/.style={blk, fill=orange!35, dashed},
+    flow/.style={->, >=stealth, gray!70},
+  ]
+  % ---- dense block -------------------------------------------------------------
+  \node[attn] (a0) at (0.6, 0) {Attention};
+  \node[ffn, minimum width=1.6cm] (f0) at (0.6, 0.85) {FFN};
+  \draw[flow] (0.6, -0.55) -- (a0.south);
+  \draw[flow] (a0) -- (f0);
+  \draw[flow] (f0.north) -- (0.6, 1.45);
+  \node[anchor=north] at (0.6, -0.6) {dense block};
+ 
+  % ---- upcycle arrow -------------------------------------------------------------
+  \draw[->, >=stealth, very thick] (1.65, 0.42) -- node[above] {upcycle} (2.75, 0.42);
+ 
+  % ---- MoE block -----------------------------------------------------------------
+  \node[attn] (a1) at (5.55, 0) {Attention};
+  \node[new] (r) at (3.45, 0.85) {router};
+  \foreach \e/\x in {1/4.35, 2/5.15, 3/5.95, 4/6.75}{
+    \node[ffn, minimum width=7.2mm] (e\e) at (\x, 0.85) {FFN$_{\e}$};
+    \draw[flow] (a1.north) -- (e\e.south);
+    \draw[flow] (e\e.north) -- (5.55, 1.5);
+  }
+  \draw[flow] (5.55, -0.55) -- (a1.south);
+  \draw[flow] (a1.north west) -- (r.south);
+  \draw[->, >=stealth, orange!80!black, dashed] (r.east) -- (e1.west);
+  \node[circle, draw, inner sep=1pt, fill=white] (sum) at (5.55, 1.6) {$+$};
+  \draw[flow] (sum.north) -- (5.55, 2.0);
+  \node[anchor=north] at (5.55, -0.6) {MoE block};
+  \node[anchor=west, align=left] at (7.2, 0.85) {identical copies\\of the dense FFN};
+ 
+  % ---- legend ----------------------------------------------------------------------
+  \fill[teal!45] (7.3, 0.0) rectangle ++(0.25, 0.18);
+  \fill[gray!20] (7.57, 0.0) rectangle ++(0.25, 0.18);
+  \node[anchor=west] at (7.85, 0.09) {copied};
+  \fill[orange!35] (7.3, -0.3) rectangle ++(0.25, 0.18);
+  \node[anchor=west] at (7.85, -0.21) {new (random)};
+\end{tikzpicture}
+\end{center}
+ 
+\vfill
+ 
+\end{frame}
+
+% ------------------------------------------------------------------------------
+
+
+\begin{frame}{Do Experts Specialize?}
+
+\vfill
+
+\begin{itemize}
+  \item Experts can specialize in different domains
+  \item However, the training method matters: Mixtral was upcycled from Mistral and does not exhibit specialization
+\end{itemize}
+
+\medskip
+\medskip
+\medskip
+
+{\centering
+  
+    {\includegraphics[width=\textwidth]{figure/domains.png}}\\
+  \citebutton{Jiang et al. (2024) \cite{jiang2024mixtral}}{https://arxiv.org/abs/2401.04088}\par}
+
+\vfill
+
+\end{frame}
+
+% ------------------------------------------------------------------------------
+
+
+
+
+\begin{frame}{MoE LLMs Today}
+
+\vfill
+
+\begin{itemize}
+  \item Most of today's largest open-weight LLMs are MoE models
+  \item They differ in the number of experts, the experts per token, and the use of shared experts that every token passes through
+\end{itemize}
+
+\vfill
+
+\begin{center}
+\footnotesize
+\begin{tabular}{@{}llrrrrr@{}}
+  \toprule
+  Model & Year & Total & Active & Routed experts & Top-$k$ & Shared \\
+  \midrule
+  Mixtral 8x7B      & 2023 & 47B   & 13B  & 8   & 2 & -- \\
+  DeepSeek-V3       & 2024 & 671B  & 37B  & 256 & 8 & 1  \\
+  Llama 4 Maverick  & 2025 & 400B  & 17B  & 128 & 1 & 1  \\
+  Qwen3-235B-A22B   & 2025 & 235B  & 22B  & 128 & 8 & -- \\
+  Kimi K2           & 2025 & 1.04T & 33B  & 384 & 8 & 1  \\
+  gpt-oss-120b      & 2025 & 117B  & 5.1B & 128 & 4 & -- \\
+  DeepSeek-V4-Pro   & 2026 & 1.6T  & 49B  & 384 & 6 & 1  \\
+  \bottomrule
+\end{tabular}
+
+\end{center}
+
+\vfill
+
+\end{frame}
+
+% ------------------------------------------------------------------------------
+
+\begin{frame}{The Trend: Ultra-Sparse MoEs}
+
+\vfill
+
+\small
+\begin{itemize}
+  \item The share of active parameters dropped from c.\ 28\,\% (Mixtral) to c.\ 3\,\% (Kimi K2, DeepSeek-V4-Pro)
+  \item \textbf{Sparsity scaling law}: at a fixed number of active parameters, adding experts keeps lowering the loss \citebutton{Kimi Team (2025) \cite{kimiteam2025k2}}{https://arxiv.org/abs/2507.20534}
+  \item Challenges: more memory, more communication, harder load balancing
+\end{itemize}
+
+\vfill
+
+\begin{center}
+\begin{tikzpicture}[font=\scriptsize]
+  % log-log axes: x = log10(total in B), y = log10(active in B)
+  \def\xs{4.5} \def\xo{1.5}
+  \def\ys{2.3} \def\yo{0.5}
+  \begin{scope}
+    \clip (0, 0) rectangle (9, 3.45);
+    \foreach \r/\lab in {1/dense, 0.3/30\,\%, 0.1/10\,\%, 0.03/3\,\%}{
+      \pgfmathsetmacro{\lr}{log10(\r)}
+      \draw[gray!60, dashed] ({\xs*(1.5-\xo)}, {\ys*(1.5+\lr-\yo)}) -- ({\xs*(3.5-\xo)}, {\ys*(3.5+\lr-\yo)});
+    }
+  \end{scope}
+  % iso-line labels at the right / top edge
+  \node[gray, anchor=south east] at ({\xs*(2.0-\xo)}, 3.45) {dense};
+  \node[gray, anchor=west] at (9, {\ys*(3.5+log10(0.03)-\yo)}) {3\,\%};
+  \node[gray, anchor=south] at ({\xs*(2.52-\xo)}, 3.45) {30\,\%};
+  \node[gray, anchor=south] at ({\xs*(3.0-\xo)}, 3.45) {10\,\%};
+  % axes
+  \draw (0, 0) rectangle (9, 3.45);
+  \foreach \v/\l in {50/50B, 100/100B, 300/300B, 1000/1T, 3000/3T}{
+    \pgfmathsetmacro{\xx}{\xs*(log10(\v)-\xo)}
+    \draw (\xx, 0) -- (\xx, 0.08);
+    \node[anchor=north] at (\xx, 0) {\l};
+  }
+  \foreach \v/\l in {5/5B, 10/10B, 30/30B, 100/100B}{
+    \pgfmathsetmacro{\yy}{\ys*(log10(\v)-\yo)}
+    \draw (0, \yy) -- (0.08, \yy);
+    \node[anchor=east] at (0, \yy) {\l};
+  }
+  \node[anchor=north] at (4.5, -0.3) {total parameters};
+  \node[anchor=south, rotate=90] at (-0.65, 1.72) {active parameters};
+  % models
+  \foreach \t/\a/\name/\pos in {
+      46.7/12.9/Mixtral 8x7B/right,
+      235/22/Qwen3-235B/above left,
+      400/17/Llama 4 Maverick/below right,
+      671/37/DeepSeek-V3/above left,
+      117/5.1/gpt-oss-120b/right,
+      1040/32.6/Kimi K2/below right,
+      1600/49/DeepSeek-V4-Pro/above left%
+  }{
+    \pgfmathsetmacro{\px}{\xs*(log10(\t)-\xo)}
+    \pgfmathsetmacro{\py}{\ys*(log10(\a)-\yo)}
+    \fill[teal!70!black] (\px, \py) circle (1.5pt);
+    \node[\pos, inner sep=2pt] at (\px, \py) {\name};
+  }
+\end{tikzpicture}
+\end{center}
+
+\vfill
+
+\end{frame}
+
+
+\section{Language Models With Latent Tokenization}
+
+
+% ==============================================================================
+% Latent tokenization: embeddings, ByT5, hierarchical models, BLT
+% Notation: vocabulary \mathcal{V}, embedding matrix W^(emb) with rows w_v,
+%   bytes indexed by i, latent tokens / patches by j (as in the BLT paper).
+% Figures: TikZ unless marked "PAPER FIGURE". Paper figures fall back to a
+%   placeholder box until the file exists in figure/.
+% Bibliography: refs-latent.bib + anthology-1.bib
+% ==============================================================================
+
+% ------------------------------------------------------------------------------
+
+\begin{frame}{Where Does Lexical Knowledge Live?}
+
+\vfill
+
+\small
+\begin{itemize}
+  \item Every token type $v \in \mathcal{V}$ has its own row $\vec w_v$ in the embedding matrix $\vec W^{(emb)} \in \mathbb{R}^{|\mathcal{V}| \times d_{model}}$
+  \item The embeddings are a \textbf{sparse lookup table}, which can be seen as the model's \textbf{hard lexicon}
+  \item Lookups cost no FLOPs, but many parameters: c.\ 30\,\% in Transformer base, c.\ 4\,\% in Llama-2-7B, but 85\,\% in mT5-Small with $|\mathcal{V}| \approx 250$k
+\end{itemize}
+
+\vfill
+
+\begin{center}
+\begin{tikzpicture}[
+    font=\scriptsize,
+    row/.style={draw, minimum width=2.6cm, minimum height=3.2mm, inner sep=0pt, fill=gray!8},
+    flow/.style={->, >=stealth, thick},
+  ]
+  % embedding matrix
+  \foreach \w/\y in {the/1.05, cat/0.7, {}/0.35, ness/0.0, {\ldots}/-0.35, sat/-0.7}{
+    \node[row] at (0, \y) {};
+    \node[anchor=east] at (-1.35, \y) {\w};
+  }
+  \node[row, fill=teal!45] (hit) at (0, 0.35) {};
+  \node[anchor=east, teal!60!black, font=\scriptsize\bfseries] at (-1.35, 0.35) {house};
+  \node[anchor=south] at (0, 1.25) {$\vec W^{(emb)}$: one row per token type};
+  \node[draw, fill=teal!45, minimum width=1.6cm, minimum height=3.2mm, inner sep=0pt] (vec) at (3.2, 0.35) {};
+  \node[anchor=south] at (3.2, 0.55) {$\vec w_{\text{house}}$};
+  \draw[flow] (hit.east) -- node[above] {lookup} (vec.west);
+  % dense layers
+  \node[draw, rounded corners=2pt, fill=violet!20, minimum width=2.2cm, minimum height=1.0cm, align=center] (layers) at (5.9, 0.35) {Transformer\\layers};
+  \draw[flow] (vec.east) -- (layers.west);
+  \node[anchor=north, align=center, gray] at (0, -0.95) {used only when the token occurs};
+  \node[anchor=north, align=center, gray] at (5.9, -0.3) {used for every token};
+\end{tikzpicture}
+\end{center}
+
+\vfill
+
+\end{frame}
+
+% ------------------------------------------------------------------------------
+
+% PAPER FIGURE: Kaplan et al. (2025), Figure 1 -- the detokenization process.
+% Already used in the tokenization lecture: copy ../02_tokenization/figure/kaplan.png
+\begin{frame}{Hard vs.\ Soft Lexicon}
+
+\vfill
+
+\small
+\begin{itemize}
+  \item Recall: LLMs build a \textbf{soft lexicon} in their weights that is much larger than the hard lexicon $\mathcal{V}$
+  \item Words split into several tokens are \textbf{detokenized} into word representations in the early and middle layers
+  \item The full word is retrieved from the FFN weights (specifically, the key-value memories from the first part of this lecture)
+\end{itemize}
+
+\medskip
+\medskip
+
+
+{\centering
+\includegraphics[width=0.5\textwidth]{figure/kaplan.png}\par}
+
+\vfill
+
+\end{frame}
+
+
+
+\begin{frame}
+\vfill
+\medskip
+\medskip
+\centering\LARGE\bfseries The layers build a soft lexicon anyway, so why keep a hard lexicon at all?
+\vfill
+\end{frame}
+
+% ------------------------------------------------------------------------------
+
+\begin{frame}{ByT5: Moving the Lexicon into the Layers}
+
+\vfill
+
+\small
+\begin{itemize}
+  \item ByT5 is mT5 without a tokenizer: the input is UTF-8 bytes, so $|\mathcal{V}| = 256 + 3$ special IDs \citebutton{Xue et al. (2022) \cite{xue-etal-2022-byt5}}{https://aclanthology.org/2022.tacl-1.17/}
+  \item The freed vocabulary parameters go into wider layers and an encoder 3$\times$ deeper than the decoder (at the same total size as mT5)
+  \item The heavy encoder replaces the embedding matrix: it has to learn all of the lexicon itself
+\end{itemize}
+
+\medskip
+
+
+\begin{center}
+\includegraphics[width=0.8\textwidth]{figure/byt5.png}
+\end{center}
+
+\vfill
+
+\end{frame}
+
+% ------------------------------------------------------------------------------
+
+\begin{frame}{ByT5: Gains and Costs}
+
+\vfill
+
+\small
+\begin{itemize}
+  \item Better than mT5 on \textbf{noisy} text
+  \item Cost: c.\ 4.1 bytes per mT5 token $\rightarrow$ c.\ 4$\times$ longer sequences, +33\,\% pre-training time, inference up to c.\ 10$\times$ slower!
+  \item Every byte runs through the full model: compute is spent uniformly, also on easy bytes
+\end{itemize}
+
+\vfill
+
+\begin{center}
+\begin{tikzpicture}[font=\scriptsize]
+  % XNLI accuracy change under (learnable) noise, ByT5 Table 6
+  \def\s{0.065} % cm per accuracy point
+  \foreach \noise/\m/\b [count=\k] in {Drop/10.2/8.2, Repetitions/8.5/4.1, Antspeak/32.0/8.7, Uppercase/7.0/1.5, Random case/25.7/1.5}{
+    \pgfmathsetmacro{\x}{(\k - 1) * 1.6}
+    \fill[gray!45] (\x, 0) rectangle ++(0.5, {-\m * \s});
+    \node[anchor=north] at ({\x + 0.25}, {-\m * \s}) {$-$\m};
+    \fill[teal!70] ({\x + 0.55}, 0) rectangle ++(0.5, {-\b * \s});
+    \node[anchor=north, teal!60!black] at ({\x + 0.8}, {-\b * \s}) {$-$\b};
+    \node[anchor=south] at ({\x + 0.525}, 0.02) {\noise};
+  }
+  \draw (-0.2, 0) -- (7.75, 0);
+  \fill[gray!45] (0.0, -1.55) rectangle ++(0.25, 0.18); \node[anchor=west] at (0.3, -1.46) {mT5-Large};
+  \fill[teal!70] (0.0, -1.85) rectangle ++(0.25, 0.18); \node[anchor=west] at (0.3, -1.76) {ByT5-Large};
+  \node[anchor=north] at (3.8, -2.35) {change in XNLI accuracy under noise};
+\end{tikzpicture}
+\end{center}
+
+\vfill
+
+\end{frame}
+
+% ==============================================================================
+
+% ------------------------------------------------------------------------------
+
+\begin{frame}{Idea: Tokenize Inside the Model}
+
+\vfill
+
+\small
+\begin{itemize}
+  \item Keep bytes at the input and output, but let the \textbf{large} model work on longer units: \textbf{latent tokens} (also called \textbf{patches} or \textbf{chunks})
+  \item A small byte-level \textbf{encoder} groups the bytes, a large \textbf{latent model} processes the groups, a small byte-level \textbf{decoder} predicts the next byte
+  \item The central design question: where does a latent token begin?
+\end{itemize}
+
+\vfill
+
+
+\begin{center}
+\begin{tikzpicture}[
+    font=\scriptsize,
+    byte/.style={draw, minimum width=3.6mm, minimum height=3.6mm, inner sep=0pt, fill=white},
+    flow/.style={->, >=stealth, gray!70},
+  ]
+  \def\bw{0.42}
+  % input bytes
+  \foreach \c [count=\i] in {t,h,e,\textvisiblespace,c,a,t,\textvisiblespace,s,a,t}{
+    \node[byte] (b\i) at ({\i * \bw}, 0) {\c};
+  }
+  % encoder band
+  \node[draw, rounded corners=2pt, fill=teal!25, minimum width=4.9cm, minimum height=4mm] (enc) at ({6 * \bw}, 0.6) {small byte-level encoder};
+  % latent tokens: [the_] [cat_] [sat]
+  \node[draw, rounded corners=2pt, fill=violet!35, minimum width=1.5cm, minimum height=4mm] (l1) at ({2.5 * \bw}, 1.35) {};
+  \node[draw, rounded corners=2pt, fill=violet!35, minimum width=1.5cm, minimum height=4mm] (l2) at ({6.5 * \bw}, 1.35) {};
+  \node[draw, rounded corners=2pt, fill=violet!35, minimum width=1.1cm, minimum height=4mm] (l3) at ({10 * \bw}, 1.35) {};
+  \draw[rounded corners=3pt, fill=violet!15] ({0.3 * \bw}, 1.05) rectangle ({11.7 * \bw}, 1.65);
+  \node[anchor=west] at ({11.8 * \bw}, 1.35) {large latent model};
+  \coordinate (lat) at ({6 * \bw}, 1.65);
+  \node[draw, rounded corners=2pt, fill=violet!35, minimum width=1.5cm, minimum height=4mm] at (l1) {$\vec p_1$};
+  \node[draw, rounded corners=2pt, fill=violet!35, minimum width=1.5cm, minimum height=4mm] at (l2) {$\vec p_2$};
+  \node[draw, rounded corners=2pt, fill=violet!35, minimum width=1.1cm, minimum height=4mm] at (l3) {$\vec p_3$};
+  \foreach \i in {1,...,4}{ \draw[flow] (enc.north -| b\i) -- (l1.south); }
+  \foreach \i in {5,...,8}{ \draw[flow] (enc.north -| b\i) -- (l2.south); }
+  \foreach \i in {9,...,11}{ \draw[flow] (enc.north -| b\i) -- (l3.south); }
+  % decoder band and output bytes
+  \node[draw, rounded corners=2pt, fill=teal!25, minimum width=4.9cm, minimum height=4mm] (dec) at ({6 * \bw}, 2.25) {small byte-level decoder};
+  \foreach \c [count=\i] in {h,e,\textvisiblespace,c,a,t,\textvisiblespace,s,a,t,\textvisiblespace}{
+    \node[byte, fill=gray!10] (o\i) at ({\i * \bw}, 2.85) {\c};
+  }
+  \draw[flow] (lat) -- (dec.south);
+  \draw[->, >=stealth, thick, orange!80!black] (enc.west) -- ++(-0.3, 0) |- (dec.west);
+  \node[anchor=south, rotate=90, orange!80!black] at (-0.23, 1.42) {residual};
+  \node[anchor=west] at ({11.6 * \bw}, 0) {bytes};
+  \node[anchor=west] at ({11.6 * \bw}, 2.85) {next bytes};
+\end{tikzpicture}
+\end{center}
+
+\vfill
+
+\end{frame}
+
+% ------------------------------------------------------------------------------
+
+\begin{frame}{Where Should a Latent Token Begin?}
+
+\vfill
+
+\small
+\begin{itemize}
+  \item \textbf{Fixed size}: every $k$ bytes (Hourglass, MegaByte) \citebutton{Yu et al. (2023) \cite{yu2023megabyte}}{https://arxiv.org/abs/2305.07185}
+  \item \textbf{Rule-based}: after spaces and other space-like bytes (SpaceByte) \citebutton{Slagle (2024) \cite{slagle2024spacebyte}}{https://arxiv.org/abs/2404.14408}
+  \item \textbf{Learned}: a boundary predictor, trained end-to-end or supervised (Dynamic Token Pooling, H-Net) \citebutton{Nawrot et al. (2023) \cite{nawrot-etal-2023-efficient}}{https://aclanthology.org/2023.acl-long.353/}
+  \item \textbf{Entropy-based}: start new patch where next byte is hard to predict (BLT) \citebutton{Pagnoni et al. (2025) \cite{pagnoni-etal-2025-byte}}{https://aclanthology.org/2025.acl-long.453/}
+\end{itemize}
+
+\vfill
+
+\begin{center}
+\begin{tikzpicture}[
+    font=\scriptsize,
+    byte/.style={minimum width=3.6mm, minimum height=3.8mm, inner sep=0pt},
+  ]
+  \def\bw{0.38}
+  % patch ids per byte for "a tiny kitten sat" (17 bytes)
+  \foreach \row/\label/\ids in {
+      0/{fixed ($k = 4$)}/{1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5},
+      -0.55/{space-like}/{1,1,2,2,2,2,2,3,3,3,3,3,3,3,4,4,4},
+      -1.1/{entropy (illustrative)}/{1,1,2,3,3,3,3,4,4,4,4,4,4,4,5,6,6}%
+  }{
+    \node[anchor=east] at (0.05, \row) {\label};
+    \foreach \id [count=\i] in \ids {
+      \pgfmathtruncatemacro{\odd}{mod(\id, 2)}
+      \ifnum\odd=1
+        \fill[teal!35] ({0.3 + \i * \bw - 0.19}, {\row - 0.19}) rectangle ++(0.38, 0.38);
+      \else
+        \fill[violet!30] ({0.3 + \i * \bw - 0.19}, {\row - 0.19}) rectangle ++(0.38, 0.38);
+      \fi
+    }
+    \foreach \c [count=\i] in {a,\textvisiblespace,t,i,n,y,\textvisiblespace,k,i,t,t,e,n,\textvisiblespace,s,a,t}{
+      \node[byte] at ({0.3 + \i * \bw}, \row) {\c};
+    }
+  }
+\end{tikzpicture}
+\end{center}
+
+\vfill
+
+\end{frame}
+
+% ------------------------------------------------------------------------------
+
+% PAPER FIGURE: Nawrot et al. (2023), Figure 1 -- architecture of the
+% dynamic-pooling Transformer. Save as figure/dtp-fig1.png
+
+
+% ------------------------------------------------------------------------------
+
+% PAPER FIGURE: Pagnoni et al. (2025), Figure 2 -- the three BLT modules.
+% Save as figure/blt-fig2.png
+\begin{frame}{Byte Latent Transformer (BLT)}
+
+\vfill
+
+\small
+\begin{itemize}
+  \item Three modules: a light \textbf{local encoder} (bytes $\rightarrow$ patches), a large \textbf{latent transformer} over patches, a light \textbf{local decoder} (patches $\rightarrow$ next bytes)
+  \item Patch boundaries come from the \textbf{entropy} of the next byte: more compute where the data is hard to predict
+  
+\end{itemize}
+
+\medskip
+
+{\centering
+  \includegraphics[width=0.7\textwidth]{figure/blt_full.png}\par}
+
+\vfill
+
+\end{frame}
+
+% ------------------------------------------------------------------------------
+
+% PAPER FIGURE: Pagnoni et al. (2025), Figure 4 -- next-byte entropies for
+% "Daenerys Targaryen is in Game of Thrones, ..." with the patch boundaries.
+% Save as figure/blt-fig4.png
+\begin{frame}{Entropy Patching}
+
+\vfill
+
+\small
+\begin{itemize}
+  \item A small byte-level LM (100M parameters) estimates the entropy of the next byte:
+        $H(x_i) = -\sum_{v} p_e(x_i = v \mid \vec x_{<i}) \log p_e(x_i = v \mid \vec x_{<i})$
+  \item New patch if $H(x_i) > \theta_g$ (global) or $H(x_i) - H(x_{i-1}) > \theta_r$ (relative)
+  \item $\theta$ is set to reach a target average patch size
+  \item Boundaries are computed during data loading: the entropy model is trained separately, \textit{not} end-to-end
+  \item Boundaries depend only on the past (\textbf{incremental}) $\neq$ BPE, where later bytes can change how a prefix is tokenized
+\end{itemize}
+
+\vfill
+
+{\centering
+ \includegraphics[width=\textwidth]{figure/entropy.png}\par}
+
+\vfill
+
+\end{frame}
+
+% ------------------------------------------------------------------------------
+
+\begin{frame}{Local Encoder: From Bytes to Patches}
+
+\vfill
+
+\begin{itemize}
+  \item Byte embeddings plus \textbf{hash n-gram embeddings} of the preceding 3- to 8-grams:
+        $\vec e_i = \vec x_i + \sum_{n=3}^{8} \vec E^{hash}_n\big(\mathrm{Hash}(g_{i,n})\big)$
+  \item Then alternating transformer and cross-attention layers
+\item Transformer layers use \textbf{local block
+causal attention mask}: each byte attends to a fixed window of preceding bytes
+\item In the cross-attention layers, each patch query attends only to the bytes of its own patch
+
+\end{itemize}
+
+\medskip
+
+{\centering
+ \includegraphics[width=0.5\textwidth]{figure/blt_enc.png}\par}
+
+\end{frame}
+
+
+\begin{frame}{Hash N-Gram Embeddings}
+ 
+\vfill
+ 
+\small
+\begin{itemize}
+  \item For byte $i$, take the n-grams $g_{i,n}$ ending at $i$ ($n = 3, \ldots, 8$), hash each into its own table, and add the rows to the byte embedding
+  \item Rolling polynomial hash with a large prime $a$:
+        $\mathrm{Hash}(g_{i,n}) = \big(\sum_{j=1}^{n} b_{i-j+1}\, a^{j-1}\big) \bmod |\vec E^{hash}_n|$
+  \item Every n-gram gets a row, at the price of occasional collisions
+\end{itemize}
+  
+\begin{center}
+\begin{tikzpicture}[
+    font=\scriptsize,
+    byte/.style={draw, minimum width=3.4mm, minimum height=3.4mm, inner sep=0pt, fill=white},
+    hl/.style={byte, fill=orange!35},
+    hash/.style={draw, rounded corners=2pt, fill=gray!12, inner sep=2pt},
+    flow/.style={->, >=stealth, gray!70},
+  ]
+  \def\bw{0.36}
+  % ---- input bytes, current position i = "r" ------------------------------------
+  \foreach \c [count=\k] in {B,e,t,t,e}{ \node[byte] at ({\k * \bw}, 2.9) {\c}; }
+  \node[hl] at ({6 * \bw}, 2.9) {r};
+  \node[anchor=south, orange!80!black] at ({6 * \bw}, 3.08) {byte $i$};
+ 
+  % ---- n-grams ending at i, each hashed into its own table ---------------------------
+  \foreach \n/\gram/\idx/\cell/\y in {3/{t,e,r}/6\,505/0/2.2, 4/{t,t,e,r}/46\,293/1/1.65, 5/{e,t,t,e,r}/288\,794/7/1.1}{
+    \foreach \c [count=\k] in \gram { \node[byte, fill=teal!15] at ({(6 - \n + \k) * \bw}, \y) {\c}; }
+    \node[hash] (h\n) at (3.0, \y) {Hash};
+    \draw[flow] ({6.55 * \bw}, \y) -- (h\n.west);
+    \node[anchor=west] (i\n) at (3.45, \y) {row \idx};
+    % table with 13 cells; the highlighted cell sits at (row index / 500 000)
+    \foreach \m in {0,...,12}{
+      \draw[fill=gray!8] ({5.15 + \m * 0.18}, {\y - 0.12}) rectangle ++(0.18, 0.24);
+    }
+    \fill[teal!60, draw=black] ({5.15 + \cell * 0.18}, {\y - 0.12}) rectangle ++(0.18, 0.24);
+    \draw[flow] (i\n.east) -- (5.1, \y);
+    \node[anchor=west] at (7.52, \y) {$\vec E^{hash}_{\n}$};
+  }
+  \node at (3.0, 0.7) {$\vdots$};
+  \node[anchor=west] at (3.45, 0.7) {$n = 6, 7, 8$ likewise};
+  \node[anchor=south, gray] at (6.32, 2.4) {500k rows per table};
+ 
+  % ---- sum with the byte embedding ---------------------------------------------------
+  \node[circle, draw, inner sep=1pt] (sum) at (8.95, 1.65) {$+$};
+  \foreach \y in {2.2, 1.65, 1.1}{ \draw[flow] (8.3, \y) -- (sum); }
+  \node[anchor=south] (xi) at (8.95, 2.5) {$\vec x_i$};
+  \draw[flow] (xi) -- (sum);
+  \node[anchor=north] (ei) at (8.95, 0.95) {$\vec e_i$};
+  \draw[flow] (sum) -- (ei);
+ 
+  % ---- the hash procedure for "ter" -------------------------------------------------
+  \node[anchor=north west, align=left, draw=gray!60, rounded corners=2pt, fill=gray!5, inner sep=3pt] at (0.0, 0.3)
+    {$\mathrm{Hash}(\text{``ter''}) = (\underbrace{114}_{\text{r}} + \underbrace{101}_{\text{e}} \cdot a + \underbrace{116}_{\text{t}} \cdot a^2) \bmod 500\,000
+      = 114 + 101 \cdot 7 + 116 \cdot 49 = 6\,505$\\[1pt]
+     {\color{gray}UTF-8 byte values; $a = 1\,000\,000\,007$, so $a \bmod 500\,000 = 7$}};
+\end{tikzpicture}
+\end{center}
+ 
+\vfill
+ 
+\end{frame}
+
+% ------------------------------------------------------------------------------
+
+\begin{frame}{Latent Transformer and Local Decoder}
+
+\vfill
+
+\small
+\begin{itemize}
+  \item \textbf{Latent transformer}: Llama-3-style, block-causal attention over patches
+  \item \textbf{Local decoder}: cross-attention with roles reversed (byte states query the patch outputs), then byte-level layers predict the next byte
+  \item With hash embeddings, a \textbf{1-layer} encoder suffices
+\end{itemize}
+
+\vfill
+
+\begin{center}
+\begin{tikzpicture}[font=\scriptsize]
+  % BLT 8B (Table 10): boxes with width ~ hidden size, height ~ number of layers
+  \def\ws{0.00075} \def\hs{0.075}
+  \foreach \name/\l/\h/\p/\x/\c in {local encoder/1/1280/20M/0/teal!45, latent transformer/32/4096/6.4B/2.4/violet!35, local decoder/6/1280/120M/6.6/teal!45}{
+    \fill[\c, draw=black] (\x, 0) rectangle ++({\h * \ws}, {\l * \hs});
+    \node[anchor=north, align=center] at ({\x + \h * \ws / 2}, -0.05) {\textbf{\name}\\ \l\ layer(s), $h = \h$\\ \p\ parameters};
+  }
+\end{tikzpicture}
+\end{center}
+
+\vfill
+
+\end{frame}
+
+% ------------------------------------------------------------------------------
+
+
+\begin{frame}{Patches Scale Better Than Tokens}
+
+\vfill
+
+\small
+\begin{itemize}
+  \item BPE: larger tokens need a larger vocabulary (e.g., Llama 3 grew its embedding table 4$\times$ to go from 3.7 to 4.4 bytes per token)
+  \item BLT: the patch size is a free knob
+  \item At a \textbf{fixed inference budget}, larger patches leave room for a larger latent model (patch size 8: 1.7$\times$ the parameters of the BPE baseline)
+  \item BLT overtakes BPE once training goes beyond the compute-optimal point
+\end{itemize}
+
+\medskip
+\medskip
+
+
+{\centering
+ \includegraphics[width=0.5\textwidth]{figure/scaling.png}\par}
+
+\vfill
+
+\end{frame}
+
+% ------------------------------------------------------------------------------
+
+\begin{frame}{Benchmark Performance}
+
+\vfill
+
+\small
+\begin{itemize}
+  \item 8B models on the same 1T tokens (Llama 3 vs.\ BLT), plus Llama 3.1 trained on 16T tokens
+  \item Noisy HellaSwag: BLT is on par with Llama 3.1
+  \item CUTE (spelling, character manipulation): BLT doubles Llama 3 and reaches 99.9 on spelling
+\end{itemize}
+
+\vfill
+
+\begin{center}
+\begin{tikzpicture}[font=\scriptsize]
+  \def\s{0.028}
+  \foreach \task/\a/\b/\c [count=\k] in {HellaSwag/79.1/80.7/80.6, {HellaSwag, noised}/56.9/64.3/64.3, CUTE/27.5/20.0/54.1}{
+    \pgfmathsetmacro{\x}{(\k - 1) * 2.6}
+    \fill[gray!35] (\x, 0) rectangle ++(0.55, {\a * \s}); \node[anchor=south] at ({\x + 0.275}, {\a * \s}) {\a};
+    \fill[gray!65] ({\x + 0.6}, 0) rectangle ++(0.55, {\b * \s}); \node[anchor=south] at ({\x + 0.875}, {\b * \s}) {\b};
+    \fill[teal!70] ({\x + 1.2}, 0) rectangle ++(0.55, {\c * \s}); \node[anchor=south, teal!60!black] at ({\x + 1.475}, {\c * \s}) {\c};
+    \node[anchor=north] at ({\x + 0.875}, 0) {\task};
+  }
+  \draw (-0.2, 0) -- (7.15, 0);
+  \fill[gray!35] (7.4, 2.0) rectangle ++(0.25, 0.18); \node[anchor=west] at (7.7, 2.09) {Llama 3 (1T)};
+  \fill[gray!65] (7.4, 1.7) rectangle ++(0.25, 0.18); \node[anchor=west] at (7.7, 1.79) {Llama 3.1 (16T)};
+  \fill[teal!70] (7.4, 1.4) rectangle ++(0.25, 0.18); \node[anchor=west] at (7.7, 1.49) {BLT (1T)};
+\end{tikzpicture}
+\end{center}
+
+\vfill
+
+\end{frame}
+
+% ------------------------------------------------------------------------------
+
+\begin{frame}{Byteificiation}
+
+\vfill
+
+\small
+\begin{itemize}
+  \item We can initialize the latent transformer with Llama 3.1's non-embedding weights and train briefly: MMLU 63.7 vs.\ 25.2 for BLT from scratch
+  \item The byteified model still trails Llama 3.1 itself, most clearly outside MMLU and HumanEval
+  \item The gap in performance between the original and the byteified model can be largely closed using retrofitting methods \citebutton{Minixhofer et al. (2026) \cite{minixhofer2026bolmo}}{https://www.nature.com/articles/s41586-026-11111-4}
+  \item Nice benefit: free posttraining via task arithmetic
+\end{itemize}
+
+\medskip
+
+{\centering
+ \includegraphics[width=0.9\textwidth]{figure/bolmo.png}\par}
+
+\vfill
+
+\end{frame}
+
+
+
+\begin{frame}
+\vfill
+\medskip
+\medskip
+\centering\LARGE\bfseries So far we have not touched the attention mechanism. Stay tuned for next week!
+\vfill
+\end{frame}
+
+
+
+
+% ------------------------------------------------------------------------------
+
+
+ 
+ 
+
+\begin{frame}[allowframebreaks,noframenumbering,plain]{References}
+\vfill
+        \tiny
+        \bibliographystyle{plain} %apalike
+        \bibliography{refs-moes}
+\vfill
+\end{frame}
+
+\endlecture
+\end{document}
