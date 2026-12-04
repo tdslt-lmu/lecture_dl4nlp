@@ -310,6 +310,8 @@
 \newcommand{\qaframecolor}{gray}     % colour of the button frame
 \newcommand{\qaroundness}{4pt}
 \newcommand{\qalinewidth}{0.8pt}
+\newcounter{qacount}
+\resetcounteronoverlays{qacount}
 
 \makeatletter
 \newcommand{\qalist}{}
@@ -343,27 +345,58 @@
             text=normal text.fg] (b) {\footnotesize Back};
     \end{tikzpicture}}}
 
-% one entry on the answer slides: {key}{question}{answer}
-\newcommand{\qa@entry}[3]{%
+\newdimen\qa@acc
+\newdimen\qa@h
+\newcommand{\qaavail}{0.88\textheight}   % usable height per answer page; tune this
+\gdef\qa@pages{}
+\gdef\qa@page{}
+
+% content of one entry: {key}{question}{answer}
+\newcommand{\qa@content}[3]{%
   \hypertarget{#1}{}%
   {\color{red}\textbf{Question:}}~#2\par
   \smallskip
   \textbf{Answer:}~#3\par
-  \nopagebreak\smallskip
+  \smallskip
   \noindent\hfill\qa@backbtn{#1-src}\par
   \bigskip
 }
 
+% turn the collected entries of the current page into a frame
+\newcommand{\qa@emit}[1]{%
+  \begin{frame}[noframenumbering]{Backup: Questions \& Answers}
+    #1
+  \end{frame}}
+
+\newcommand{\qa@flush}{%
+  \xappto\qa@pages{\noexpand\qa@emit{\unexpanded\expandafter{\qa@page}}}%
+  \gdef\qa@page{}%
+  \global\qa@acc=0pt\relax}
+
+% one entry on the answer slides: {key}{question}{answer}
+\newcommand{\qa@entry}[3]{%
+  \savebox{\qa@measure}{%
+    \usebeamerfont{normal text}%
+    \begin{minipage}{\textwidth}\qa@content{#1}{#2}{#3}\end{minipage}}%
+  \qa@h=\dimexpr\ht\qa@measure+\dp\qa@measure\relax
+  \ifdim\dimexpr\qa@acc+\qa@h\relax>\dimexpr\qaavail\relax
+    \ifdim\qa@acc>0pt \qa@flush\fi
+  \fi
+  \gappto\qa@page{\qa@content{#1}{#2}{#3}}%
+  \global\qa@acc=\dimexpr\qa@acc+\qa@h\relax
+}
+
 % \qa{question}{answer}
+\makeatletter
 \newcommand{\qa}[2]{%
   \begingroup
-  \edef\qa@key{qa:\pdf@mdfivesum{\detokenize{#1}}}%
+  \stepcounter{qacount}%
+  \edef\qa@key{qa:\arabic{qacount}}%
   \ifcsname \qa@key @seen\endcsname\else
     \global\expandafter\let\csname \qa@key @seen\endcsname\relax
     \edef\qa@tmp{\noexpand\qa@entry{\qa@key}}%
     \expandafter\gappto\expandafter\qalist\expandafter{\qa@tmp{#1}{#2}}%
   \fi
-  \par\smallskip\noindent
   \hypertarget{\qa@key -src}{}%
   \qa@box{\qa@key}{{\color{red}\textbf{Question:}}~#1}%
   \endgroup
@@ -371,7 +404,11 @@
 \makeatother
 
 % all answers, broken over as many slides as needed
+\makeatletter
 \newcommand{\qaslides}{%
-  \begin{frame}[allowframebreaks,noframenumbering,plain]{Backup: Questions \& Answers}
-    \qalist
-  \end{frame}}
+  \global\qa@acc=0pt\relax
+  \gdef\qa@pages{}\gdef\qa@page{}%
+  \qalist                                        % measures and packs all entries
+  \ifx\qa@page\@empty\else\qa@flush\fi           % last, partly filled page
+  \qa@pages}                                     % emits the frames
+\makeatother
