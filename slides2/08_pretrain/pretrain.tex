@@ -1,0 +1,1560 @@
+% ==============================================================================
+% Deep Learning for NLP II -- Pretraining: Scaling, Data, and Training Stages
+%
+% Parts: (0) the LLM training pipeline today (OLMo 3 model flow)
+%        (1) scaling laws revisited: Kaplan, Chinchilla, overtraining, what the
+%            exponent means (mean estimation, nonparametric regression,
+%            intrinsic dimension), emergence, task scaling laws (model ladder),
+%            perplexity / compression vs. downstream performance
+%        (2) pretraining data: data decisions with small experiments
+%            (DataDecide), the mixing problem, DoReMi, data mixing laws,
+%            RegMix, Organize the Web (WebOrganizer), OLMo 3 swarm mixing
+%        (3) around the main run: prepretraining, LR schedules (WSD),
+%            annealing, midtraining, merging, long-context extension
+%
+% Paper screenshots (shown as dashed placeholders until the file exists):
+%   figure/olmo3-model-flow.png      OLMo Team (2025), Olmo 3, Fig. 2
+%                                    (model flow: base training left, post-training right)
+%   figure/olmo3-eval-flow.png       OLMo Team (2025), Olmo 3, Fig. 1
+%                                    (eval averages along Pretrain/Midtrain/Long context
+%                                    and SFT/DPO/RL, compared to other open models)
+%   figure/huang-compression.png     Huang et al. (2024), Compression Represents
+%                                    Intelligence Linearly, Fig. 1 (score vs. BPC)
+%   figure/regmix-overview.png       Liu et al. (2025), RegMix, Fig. 1 in arXiv v1
+%                                    = Fig. 2 in ICLR version (rank invariance; 512x1M
+%                                    proxies vs. 64x1B models)
+%   figure/weborganizer-domains.png  Wettig et al. (2025), Organize the Web, Fig. 1
+%                                    (treemaps of the 24 topic and 24 format domains)
+%   figure/nca-overview.png          Lee et al. (2026), Training LMs via Neural
+%                                    Cellular Automata, Fig. 1 (NCA pre-pre-training)
+%
+% Alternative PAPER FIGUREs for slides that use self-drawn TikZ/pgfplots figures:
+%   Kaplan et al. (2020) Fig. 1; Hoffmann et al. (2022) Fig. 3 (IsoFLOPs);
+%   Bhagia et al. (2024) Fig. 1 (chained MMLU prediction);
+%   Schaeffer et al. (2023) Fig. 2; Hu et al. (2025) Fig. 1;
+%   Haegele et al. (2024) Figs. 2-3; Wen et al. (2025) Fig. 1 (river valley);
+%   Olmo 3 Fig. 10 (quality-aware upsampling); Wang et al. (2025) Fig. 1 (OctoThinker).
+%
+% All plots without a "PAPER FIGURE" are drawn from numbers reported in the
+% cited papers or from clearly labeled toy models / illustrations.
+% Bibliography: refs-pretrain.bib
+% ==============================================================================
+
+\documentclass[11pt,compress,t,notes=noshow, xcolor=table]{beamer}
+
+\input{../../style/preamble_new}
+\usepackage{tcolorbox}
+\usepackage{dsfont}
+\usepackage{tikz}
+\usetikzlibrary{decorations.pathreplacing}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+
+
+% Run bibliography entries together instead of breaking after each block
+\setbeamertemplate{bibliography entry title}{}
+\setbeamertemplate{bibliography entry location}{}
+\setbeamertemplate{bibliography entry note}{}
+
+% Numbered labels [1], [2] instead of the little paper icon
+\setbeamertemplate{bibliography item}{\insertbiblabel}
+
+% ToC
+\AtBeginSection[]{
+	\begin{frame}[noframenumbering]
+	\frametitle{Outline}
+	\setcounter{tocdepth}{1}
+	\tableofcontents[currentsection]
+\end{frame}
+}
+
+
+% ==============================================================================
+% Helpers
+% ==============================================================================
+
+% Paper screenshots: falls back to a dashed placeholder box until the file
+% exists in figure/. Usage: \paperfigure[height]{width}{file}{description}
+\newcommand{\paperfigure}[4][0.3\textheight]{%
+  \IfFileExists{#3}{\includegraphics[width=#2]{#3}}{%
+    \tikz\node[draw=gray!60, dashed, fill=gray!6, rounded corners=2pt,
+               minimum width=#2, minimum height=#1, text width=0.9*#2,
+               align=center, font=\scriptsize, text=gray!70!black]
+      {\textbf{PAPER FIGURE}\\[2pt] #4\\[2pt] \texttt{\detokenize{#3}}};}}
+
+% Good / bad entries in comparison tables
+\newcommand{\good}[1]{\textcolor{teal!60!black}{#1}}
+\newcommand{\bad}[1]{\textcolor{red!70!black}{#1}}
+
+% One-line takeaway box
+\newcommand{\takeaway}[1]{%
+  \begin{center}
+  \tikz\node[draw=teal!60!black, fill=teal!8, rounded corners=2pt,
+             text width=0.86\textwidth, align=center, inner sep=4pt, font=\small]{#1};
+  \end{center}}
+  
+% Highlighted phrase inside running text
+\newcommand{\hlt}[1]{{\setlength{\fboxsep}{1pt}\colorbox{orange!30}{#1}}}
+
+% Stage colors, used consistently throughout the lecture
+\colorlet{cpre}{violet!35}   % prepretraining
+\colorlet{cpt}{teal!40}      % pretraining
+\colorlet{cmid}{orange!45}   % midtraining / annealing
+\colorlet{clc}{olive!40}     % long-context extension
+\colorlet{csft}{cyan!30}     % SFT
+\colorlet{cdpo}{blue!25}     % preference tuning
+\colorlet{crl}{magenta!25}   % RL
+
+\tikzset{
+  stage/.style={draw, rounded corners=2pt, minimum height=7mm, align=center,
+                font=\scriptsize, inner sep=2pt},
+  flow/.style={->, >=stealth, thick},
+  note/.style={font=\tiny, text=gray!70!black, align=center},
+}
+
+% Common style for small plots
+\pgfplotsset{
+  lec/.style={
+    axis lines=left,
+    tick label style={font=\tiny},
+    label style={font=\scriptsize},
+    title style={font=\scriptsize, yshift=-1mm},
+    legend style={font=\tiny, draw=none, fill=none},
+    legend cell align=left,
+    every axis plot/.append style={thick},
+  },
+}
+
+\title{Deep Learning for NLP II}
+
+\begin{document}
+
+\titlemeta{
+Pretraining
+}{}{
+figure/datadecide.png
+}{
+\item Overview of LM training pipeline
+\item Pretraining objective
+\item Data mixing
+\item Prepretraining and midtraining
+}
+
+
+\begin{frame}{New MoE Example}
+
+\vfill
+
+\medskip
+\medskip
+
+\centering
+\includegraphics[width=0.9\textwidth]{figure/ergo.png}
+  
+  
+\vfill
+
+
+\end{frame}
+
+
+
+\begin{frame}{Ergo Details}
+
+\vfill
+\medskip
+\centering
+\includegraphics[width=\linewidth]{figure/ergo-vllm.png}\\
+\url{https://vllm.ai/blog/2026-12-01-amazon-ergo}
+\vfill
+
+
+\end{frame}
+
+
+\begin{frame}{Outline}
+\tableofcontents
+\end{frame}
+
+
+
+% ------------------------------------------------------------------------------
+
+\section{Modern LM Training Pipeline}
+
+% ------------------------------------------------------------------------------
+
+
+% ------------------------------------------------------------------------------
+
+\begin{frame}{Overview}
+
+\vfill
+
+\begin{itemize}
+  \item \textbf{Base model training}: pretraining $\rightarrow$ midtraining $\rightarrow$ long context
+  \item \textbf{Posttraining}: supervised finetuning (SFT) $\rightarrow$ preference tuning (DPO) $\rightarrow$ reinforcement learning with verifiable rewards (RLVR)
+  \item Several variants branch off one base model (e.g., Think, Instruct, RL-Zero) \citebutton{OLMo Team (2025) \cite{olmo2025olmo3}}{https://arxiv.org/abs/2512.13961}
+\end{itemize}
+
+\medskip
+\medskip
+
+\centering
+\includegraphics[width=0.9\textwidth]{figure/olmo3-model-flow.png}
+
+\vfill
+
+\end{frame}
+
+% ------------------------------------------------------------------------------
+
+\begin{frame}{What Changes Along the Pipeline?}
+
+\vfill
+
+\begin{itemize}
+  \item Every stage has its own \textbf{data}, \textbf{training objective} and \textbf{learning-rate schedule}
+  \item From left to right: fewer tokens, more targeted data
+\end{itemize}
+
+\medskip
+
+
+\begin{center}
+\begin{tikzpicture}[
+    hd/.style={stage, minimum width=\bw cm, minimum height=6mm, inner xsep=0.8pt, font=\scriptsize\bfseries},
+    cell/.style={anchor=north, text width=\bw cm - 2pt, align=center, font=\tiny, inner sep=1pt},
+    rowlab/.style={anchor=north east, font=\tiny\bfseries, text=gray!70!black, inner sep=1pt},
+    brace/.style={decorate, decoration={brace, amplitude=4pt}, thick},
+  ]
+  % --- geometry: all boxes share one width, all gaps are \gap -------------------
+  \def\bw{1.68}                          % box width (fits "Long context")
+  \def\gap{0.1}                          % gap between neighboring boxes
+  \pgfmathsetmacro{\dx}{\bw + \gap}      % column pitch
+  \pgfmathsetmacro{\hw}{\bw / 2}         % half box width
+  \def\yD{-0.6}                          % top of the data row (= header bottom - \gap)
+  \def\yL{-1.25}                         % top of the loss row
+  \def\yR{-2.0}                          % top of the LR row
+  % --- headers -----------------------------------------------------------------
+  \foreach \i/\name/\col in {0/Pretraining/cpt, 1/Midtraining/cmid, 2/Long context/clc,
+                             3/SFT/csft, 4/DPO/cdpo, 5/RL/crl}{
+    \node[hd, fill=\col] (h\i) at ({\i * \dx}, 0) {\name};
+  }
+  % --- rows (top-aligned, so every column has the same spacing) -------------------
+  \node[rowlab] at ({-\hw - 0.08}, \yD) {Data};
+  \node[rowlab] at ({-\hw - 0.08}, \yL) {Loss};
+  \node[rowlab] at ({-\hw - 0.08}, \yR) {LR};
+  \foreach \i/\txt in {0/{web-scale, mostly natural text},
+                       1/{synthetic math/ code/QA, traces},
+                       2/{long documents + midtraining data},
+                       3/{prompt-response demonstrations},
+                       4/{chosen vs.\ rejected responses},
+                       5/{prompts + verifiers (e.g., math)}}{
+    \node[cell] at ({\i * \dx}, \yD) {\txt};
+  }
+  \foreach \i/\txt in {0/{next token, all tokens}, 1/{next token, all tokens}, 2/{next token, all tokens},
+                       3/{next token, response only}, 4/{preference loss}, 5/{expected reward}}{
+    \node[cell] at ({\i * \dx}, \yL) {\txt};
+  }
+  % --- LR sparklines (x in [-0.6, 0.6] around each column, y in [\yR - 0.5, \yR]) ----
+  \begin{scope}[gray!70!black, thick, yshift={(\yR + 2.1) * 1cm}]
+    \draw ({0*\dx - 0.6}, -2.6) -- ({0*\dx - 0.5}, -2.12) -- ({0*\dx + 0.4}, -2.15) to[out=0, in=170] ({0*\dx + 0.6}, -2.3);
+    \draw ({1*\dx - 0.6}, -2.3) -- ({1*\dx + 0.6}, -2.6);
+    \draw ({2*\dx - 0.6}, -2.4) -- ({2*\dx + 0.6}, -2.6);
+    \draw ({3*\dx - 0.6}, -2.6) -- ({3*\dx - 0.5}, -2.4) -- ({3*\dx + 0.6}, -2.58);
+    \draw ({4*\dx - 0.6}, -2.6) -- ({4*\dx - 0.5}, -2.5) -- ({4*\dx + 0.6}, -2.59);
+    \draw ({5*\dx - 0.6}, -2.52) -- ({5*\dx + 0.6}, -2.52);
+  \end{scope}
+  % --- braces (span exactly the outer box edges) -------------------------------
+  \draw[brace] ({-\hw}, 0.4) -- ({2*\dx + \hw}, 0.4) node[midway, above=4pt, font=\scriptsize] {base model training};
+  \draw[brace] ({3*\dx - \hw}, 0.4) -- ({5*\dx + \hw}, 0.4) node[midway, above=4pt, font=\scriptsize] {posttraining};
+  % --- gradient arrow ----------------------------------------------------------
+  \shade[left color=teal!50, right color=magenta!40] ({-\hw}, {\yR - 0.75}) rectangle ({5*\dx + \hw}, {\yR - 0.85});
+  \node[anchor=north west, font=\tiny] at ({-\hw}, {\yR - 0.87}) {trillions of tokens, broad};
+  \node[anchor=north east, font=\tiny] at ({5*\dx + \hw}, {\yR - 0.87}) {millions of tokens, targeted};
+\end{tikzpicture}
+\end{center}
+
+\vfill
+
+\end{frame}
+
+% ------------------------------------------------------------------------------
+
+\begin{frame}{Most Compute Goes Into the Base Model}
+
+\vfill
+
+\begin{itemize}
+  \item Olmo 3: pretraining $\rightarrow$ \textbf{more than 90\,\%} of the total compute
+  \item Each later stage is 1--2 orders of magnitude smaller in tokens
+  \item Posttraining runs are cheap but repeated many times (sweeps over learning rates, RL runs) \citebutton{OLMo Team (2025) \cite{olmo2025olmo3}}{https://arxiv.org/abs/2512.13961}
+\end{itemize}
+
+\medskip
+\medskip
+
+
+\begin{center}
+\begin{tikzpicture}
+    \begin{axis}[lec,
+      ybar=6pt, bar width=10pt, width=5.6cm, height=4.0cm,
+      ymode=log, ymin=1e10, ymax=3e13, log origin=infty,
+      nodes near coords, point meta=explicit symbolic,
+      nodes near coords style={font=\tiny, inner sep=1.5pt},
+      symbolic x coords={Pretraining, Midtraining, Long context},
+      xtick=data, x tick label style={font=\tiny},
+      ylabel={training tokens},
+      enlarge x limits=0.25,
+      legend style={at={(1.0,1.0)}, anchor=north east},
+      title={Olmo 3: tokens per base stage},
+    ]
+    \addplot[fill=teal!45, draw=teal!60!black] coordinates {(Pretraining,5.93e12) [5.9T] (Midtraining,1e11) [100B] (Long context,5e10) [50B]};
+    \addplot[fill=orange!45, draw=orange!70!black] coordinates {(Pretraining,5.5e12) [5.5T] (Midtraining,1e11) [100B] (Long context,1e11) [100B]};
+    \legend{7B, 32B}
+  \end{axis}
+  \begin{scope}[xshift=5.3cm, yshift=0.5cm]
+    \def\dayscale{0.075}
+    \node[anchor=south west, font=\scriptsize] at (0, 2.0) {Olmo 3 32B: wall-clock time};
+    \fill[teal!45] (0, 1.2) rectangle ({47 * \dayscale}, 1.65);
+    \node[anchor=west, font=\tiny] at (0.05, 1.425) {base model: $\sim$47 days};
+    \fill[cdpo] (0, 0.4) rectangle ({9 * \dayscale}, 0.85);
+    \node[anchor=west, font=\tiny] at ({9 * \dayscale + 0.05}, 0.625) {posttraining: $\sim$9 days};
+    \draw[gray] (0, 0.2) -- (0, 1.85);
+    \node[note, anchor=north west, align=left] at (0, 0.15) {1024 H100s; $\approx$\,\$2.75M\\at \$2 per GPU-hour};
+  \end{scope}
+\end{tikzpicture}
+\end{center}
+
+\vfill
+
+\end{frame}
+
+% ------------------------------------------------------------------------------
+
+\begin{frame}{Why Care About Pretraining?}
+
+\vfill
+
+\begin{itemize}
+  \item Capabilities are largely acquired in pretraining $\leftrightarrow$ posttraining elicits and further shapes them
+  \item Gains of the base model carry over through SFT, DPO, and RL
+  \item Later base stages are increasingly designed for \textbf{posttrainability}
+\end{itemize}
+
+\medskip
+
+
+\centering
+  \includegraphics[width=0.95\textwidth]{figure/olmo3-eval-flow.png}
+
+\vfill
+
+\end{frame}
+
+\section{Pretraining Objective Revisited}
+
+% ------------------------------------------------------------------------------
+
+\begin{frame}{The Pretraining Objective}
+
+\vfill
+
+\begin{itemize}
+  \item Factorize text autoregressively: $p_\theta(x_1, \ldots, x_T) = \prod_{t} p_\theta(x_t \mid x_{<t})$
+  \item Minimize the average negative log-likelihood (cross-entropy) over all tokens:
+        $L(\theta) = -\frac{1}{T} \sum_{t} \log p_\theta(x_t \mid x_{<t})$
+  \item Documents are concatenated and packed into fixed-length sequences (e.g., 8{,}192 tokens in Olmo 3)
+\end{itemize}
+
+\medskip
+
+\begin{center}
+\begin{tikzpicture}[
+    tk/.style={draw=black!30, rounded corners=1.5pt, minimum height=5mm, minimum width=1.25cm,
+               font=\scriptsize\ttfamily, fill=gray!10, inner sep=1pt},
+    tgt/.style={tk, fill=teal!20},
+  ]
+  \foreach \i/\w in {0/The, 1/keys, 2/to, 3/the, 4/cabinet, 5/are}{
+    \node[tk] (in\i) at ({\i * 1.45}, 0) {\w};
+  }
+  \node[draw, rounded corners=2pt, fill=cpt, minimum width=8.5cm, minimum height=6mm, font=\scriptsize] (lm) at ({2.5 * 1.45}, 0.95) {decoder-only transformer (causal attention)};
+  \foreach \i/\w in {0/keys, 1/to, 2/the, 3/cabinet, 4/are, 5/on}{
+    \node[tgt] (out\i) at ({\i * 1.45}, 1.9) {\w};
+    \draw[->, >=stealth, gray] (in\i.north) -- (in\i.north |- lm.south);
+    \draw[->, >=stealth, gray] (out\i.south |- lm.north) -- (out\i.south);
+    \pgfmathtruncatemacro{\t}{\i + 1}
+    \node[font=\scriptsize, text=red!70!black] at ({\i * 1.45}, 2.42) {$\ell_{\t}$};
+  }
+  \node[font=\scriptsize, text=red!70!black] at ({2.5 * 1.45}, 2.9) {$\mathcal{L} = \frac{1}{6} \sum_t \ell_t$, \quad $\ell_t = -\log p_\theta(x_{t+1} \mid x_{\leq t})$};
+  \node[anchor=east, font=\tiny] at (-0.75, 0) {input};
+  \node[anchor=east, font=\tiny] at (-0.75, 1.9) {target};
+\end{tikzpicture}
+\end{center}
+
+\vfill
+
+\end{frame}
+
+% ------------------------------------------------------------------------------
+
+% ==============================================================================
+% Replacement for the frame "Perplexity and Bits per Byte": three frames
+% (Perplexity / Bits per Byte / Bits per Byte During Pretraining).
+% Needs: \paperfigure, the 'flow' TikZ style, and the bib entries at the end.
+% Paper screenshot: figure/teleflm-bpb.png = Tele-FLM Technical Report, Fig. 3
+% ==============================================================================
+
+
+% ------------------------------------------------------------------------------
+
+\begin{frame}{Pretraining As Multitask Learning}
+
+\vfill
+
+\begin{itemize}
+  \item Every token is supervised example for \emph{some} task \citebutton{Radford et al. (2019) \cite{radford2019language}}{https://cdn.openai.com/better-language-models/language_models_are_unsupervised_multitask_learners.pdf}
+  \item A single loss trains grammar, knowledge, reasoning, etc.
+  \item Tokens differ widely in difficulty and value: \texttt{the} is easy, a fact or a sum is hard \citebutton{Wei (2023) \cite{wei2023intuitions}}{https://jasonwei.net/blog/some-intuitions-about-large-language-models}
+\end{itemize}
+
+\medskip
+\medskip
+
+
+\begin{center}
+\scriptsize
+\renewcommand{\arraystretch}{1.25}
+\begin{tabular}{@{}l l l@{}}
+  \toprule
+  \textbf{context} & \textbf{next token} & \textbf{implicit task} \\
+  \midrule
+  The keys to the cabinet \ldots                             & \colorbox{teal!20}{are}      & agreement (syntax) \\
+  The capital of Australia is \ldots                         & \colorbox{teal!20}{Canberra} & world knowledge \\
+  Two hours I will never get back. Rating: \ldots            & \colorbox{teal!20}{1/5}      & sentiment \\
+  17 + 25 = \ldots                                           & \colorbox{teal!20}{42}       & arithmetic \\
+  Anna lent Ben her umbrella because \ldots\ was getting wet & \colorbox{teal!20}{he}       & coreference \\
+  \texttt{def add(a, b): return} \ldots                      & \colorbox{teal!20}{\texttt{a + b}} & code \\
+  \bottomrule
+\end{tabular}
+\end{center}
+
+\vfill
+
+\end{frame}
+
+% ------------------------------------------------------------------------------
+
+\begin{frame}{Example: Translation}
+
+\vfill
+
+\begin{itemize}
+\item PaLM saw over 30M translation pairs in $\geq 44$ languages by accident \citebutton{Briakou et al. (2023) \cite{briakou2023searching}}{https://aclanthology.org/2023.acl-long.524/}
+\item Removing these pairs hurts translation performance
+\end{itemize}
+\medskip
+\medskip
+\centering
+\includegraphics[width=0.5\textwidth]{figure/radford.png}\\
+\citebutton{Radford et al. (2019) \cite{radford2019language}}{https://cdn.openai.com/better-language-models/language_models_are_unsupervised_multitask_learners.pdf}
+
+\vfill
+
+\end{frame}
+
+% ------------------------------------------------------------------------------
+\begin{frame}{Implicit Bayesian Inference in Pretraining}
+
+\vfill
+
+\begin{itemize}
+  \item Pretraining documents generated by latent \textbf{concept} (e.g., topic)
+  \item To predict later tokens, the model must infer the concept from earlier ones, so pretraining rewards \textbf{implicit Bayesian inference}
+  \item In few-shot prompts, the same inference still identifies the shared concept $\rightarrow$ \textbf{in-context learning} \citebutton{Xie et al. (2022) \cite{xie2022explanation}}{https://arxiv.org/abs/2111.02080}
+\end{itemize}
+
+\medskip
+
+\begin{center}
+\begin{tikzpicture}[
+    box/.style={draw=gray!60, rounded corners=2pt, fill=gray!8, inner sep=4pt},
+    cpt/.style={draw=teal!60!black, rounded corners=2pt, fill=teal!20, inner sep=4pt, font=\scriptsize, align=center},
+    lab/.style={font=\scriptsize\bfseries, anchor=west},
+  ]
+  % --- row 1: pretraining ------------------------------------------------------------
+  \node[lab] at (-0.2, 3.1) {pretraining: a concept generates a document};
+  \node[cpt] (c1) at (0.9, 2.25) {concept: capital};
+  \node[box, anchor=west, font=\scriptsize, text width=6.5cm, align=left] (d1) at (3.3, 2.25)
+    {\ldots\ Spain's capital, Madrid, sits on a high plateau. \mbox{Vienna}, the capital of Austria, lies
+     on the Danube. And in Greece, \textcolor{teal!60!black}{\textbf{Athens}}, \ldots};
+  \draw[flow] (c1.east) -- node[above, font=\tiny] {generates} (d1.west);
+  % --- row 2: in-context learning ------------------------------------------------------
+  \node[lab] at (-0.2, 1.25) {in-context learning: infer the concept from the prompt};
+  \node[box, align=left, font=\scriptsize\ttfamily] (p) at (0.9, 0.4)
+    {France $\rightarrow$ Paris\\ Japan\ \ $\rightarrow$ Tokyo\\ Italy\ \ $\rightarrow$ \_\_\_};
+  % posterior over concepts
+  \begin{scope}[xshift=3.2cm]
+    \foreach \i/\h/\lab/\c in {0/0.85/capital/teal, 1/0.18/language/gray, 2/0.1/currency/gray}{
+      \fill[\c!50] ({\i * 0.95}, 0) rectangle ++(0.6, \h);
+      \node[anchor=north, font=\tiny] at ({\i * 0.95 + 0.3}, -0.02) {\lab};
+    }
+    \draw[gray] (-0.15, 0) -- (2.65, 0);
+    \node[anchor=north, font=\tiny] at (1.25, -0.27) {$p(\text{concept} \mid \text{prompt})$};
+  \end{scope}
+  \draw[flow] (p.east) -- (3.0, 0.4);
+  % prediction
+  \node[cpt, font=\scriptsize\ttfamily] (o) at (8.6, 0.4) {Rome};
+  \draw[flow] (6.05, 0.4) -- node[above, font=\tiny] {predict with} node[below, font=\tiny] {this concept} (o.west);
+  % formula
+  \node[font=\scriptsize] at (4.3, -1.1)
+    {$p(\texttt{Rome} \mid \text{prompt}) = \sum_{\text{concept}} p(\texttt{Rome} \mid \text{concept}, \text{prompt}) \cdot p(\text{concept} \mid \text{prompt})$};
+\end{tikzpicture}
+\end{center}
+
+\vfill
+
+\end{frame}
+
+
+
+
+
+
+\begin{frame}{Perplexity}
+
+\vfill
+
+\begin{itemize}
+  \item Per-token loss uses the natural log (measured in \textbf{nats per token})
+  \item Perplexity (PPL) undoes the log:
+        {\setlength{\abovedisplayskip}{3pt}\setlength{\belowdisplayskip}{3pt}
+        \begin{align*}
+          \text{PPL} = e^{L}
+            &= \exp\big(-\tfrac{1}{T} \sum\nolimits_{t} \ln p_t\big)
+             && \text{definition of } L \\
+            &= \exp\big(\sum\nolimits_{t} \ln p_t^{-1/T}\big)
+             && a \ln x = \ln x^{a} \\
+            &= \prod\nolimits_{t} p_t^{-1/T}
+             && e^{\sum_t \ln x_t} = \prod\nolimits_t x_t \\
+            &= \big(\prod\nolimits_{t} 1/p_t\big)^{1/T}
+             && \text{geometric mean of } 1/p_t
+        \end{align*}}
+  \item $1/p_t$: the number of equally likely options that would give probability $p_t$ (e.g., $p_t = 1/4$ is like guessing among 4)
+  \item PPL is the \textbf{geometric mean} of these numbers (i.e., the typical number of options per token)
+\end{itemize}
+
+\vfill
+
+\end{frame}
+
+% ------------------------------------------------------------------------------
+
+\begin{frame}{Perplexity: Intuition}
+
+\vfill
+
+\begin{itemize}
+  \item A model that always spreads its probability evenly over $k$ tokens has $p_t = 1/k$, so $L = \ln k$ and $\text{PPL} = k$
+  \item $\text{PPL} = k$ means that the model is as uncertain as a \textbf{uniform choice among $k$ tokens} \citebutton{Jurafsky \& Martin \cite{jurafsky2026slp}}{https://web.stanford.edu/~jurafsky/slp3/3.pdf}
+  \item Confident mistakes are expensive: if \texttt{the} got $p = 0.001$ instead of $0.8$, PPL would jump from $3.2$ to $16.8$
+  \end{itemize}
+
+\medskip
+
+
+\begin{center}
+\begin{tikzpicture}[
+    tk/.style={draw=black!30, rounded corners=1.5pt, minimum height=4.6mm, minimum width=0.85cm,
+               font=\scriptsize\ttfamily, fill=gray!10, inner sep=1pt},
+  ]
+  \def\bh{1.3}   % bar height for p = 1
+  \def\dx{0.95}  % column spacing
+  \def\xr{5.3}   % x offset of the right panel
+  % --- row labels ----------------------------------------------------------------
+  \node[anchor=east, font=\tiny] at (-0.55, 0) {target};
+  \node[anchor=east, font=\tiny, text=red!70!black] at (-0.55, -0.42) {$-\ln p$};
+  % --- left: actual model --------------------------------------------------------
+  \node[font=\scriptsize\bfseries] at ({1.5 * \dx}, 1.75) {our model};
+  \foreach \i/\w/\p/\nl in {0/cat/0.10/2.30, 1/sat/0.25/1.39, 2/on/0.50/0.69, 3/the/0.80/0.22}{
+    \node[tk] at ({\i * \dx}, 0) {\w};
+    \fill[orange!55] ({\i * \dx - 0.2}, 0.3) rectangle ({\i * \dx + 0.2}, {0.3 + \bh * \p});
+    \node[font=\tiny, anchor=south] at ({\i * \dx}, {0.3 + \bh * \p}) {$\p$};
+    \node[font=\tiny, text=red!70!black] at ({\i * \dx}, -0.42) {\nl};
+  }
+  \node[font=\scriptsize] at ({1.5 * \dx}, -0.85) {$L = 1.15$ nats, \;PPL $= e^{1.15} \approx 3.2$};
+  % --- middle ----------------------------------------------------------------------
+  \node[font=\scriptsize, align=center] at ({(3 * \dx + \xr) / 2}, 0.6) {same loss\\ $\Longleftrightarrow$};
+  % --- right: equivalent model with constant p = 1/PPL --------------------------------
+  \node[font=\scriptsize\bfseries] at ({\xr + 1.5 * \dx}, 1.75) {constant $p = 1/\text{PPL} \approx 0.32$};
+  \foreach \i/\w in {0/cat, 1/sat, 2/on, 3/the}{
+    \node[tk] at ({\xr + \i * \dx}, 0) {\w};
+    \fill[teal!50] ({\xr + \i * \dx - 0.2}, 0.3) rectangle ({\xr + \i * \dx + 0.2}, {0.3 + \bh * 0.32});
+    \node[font=\tiny, anchor=south] at ({\xr + \i * \dx}, {0.3 + \bh * 0.32}) {$0.32$};
+    \node[font=\tiny, text=red!70!black] at ({\xr + \i * \dx}, -0.42) {1.15};
+  }
+  \node[font=\scriptsize] at ({\xr + 1.5 * \dx}, -0.85) {$L = 1.15$ nats, \;PPL $= e^{1.15} \approx 3.2$};
+  % --- note --------------------------------------------------------------------------
+  \node[font=\tiny, text=gray!70!black] at ({(3 * \dx + \xr) / 2 + 0.2}, -1.3)
+    {bars: probability of the correct next token, context ``\texttt{The cat sat on the}''};
+\end{tikzpicture}
+\end{center}
+
+\vfill
+
+\end{frame}
+
+% ------------------------------------------------------------------------------
+
+\begin{frame}{Bits per Byte}
+
+\vfill
+
+\begin{itemize}
+  \item Loss and perplexity are \textbf{per token}, so they depend on the tokenizer: longer tokens mean fewer but harder predictions
+  \item Convert nats to bits ($1$ nat $= 1/\ln 2 \approx 1.44$ bits), divide by bytes: \[\text{BPB} = \dfrac{L \cdot \#\text{tokens}}{\ln 2 \cdot \#\text{bytes}}\]
+  \item Example: $L = 2.0$ nats/token, $\approx 4$ bytes/token $\Rightarrow$ BPB $= 2.0 / (4 \cdot 0.69) \approx 0.72$
+\end{itemize}
+
+\begin{center}
+\begin{tikzpicture}[
+    tok/.style={draw=black!30, rounded corners=1.5pt, minimum height=5mm, inner sep=2pt,
+                font=\scriptsize\ttfamily, text height=1.6ex, text depth=0.4ex},
+    loss/.style={font=\tiny, text=red!70!black, anchor=north, inner sep=1pt},
+    hd/.style={font=\scriptsize\bfseries, align=center},
+  ]
+  % column headers
+  \node[hd] at (4, 1.65) {nats\\ per token};
+  \node[hd] at (6.4, 1.65) {bits\\ per byte};
+  % tokenizer A
+  \node[anchor=east, font=\scriptsize] at (-0.2, 0.9) {tokenizer A};
+  \node[tok, fill=teal!25, anchor=west] (a1) at (0, 0.9) {un};
+  \node[tok, fill=teal!25, anchor=west] (a2) at (a1.east) {believ};
+  \node[tok, fill=teal!25, anchor=west] (a3) at (a2.east) {ably};
+  \node[loss] at (a1.south) {1.04};
+  \node[loss] at (a2.south) {2.08};
+  \node[loss] at (a3.south) {1.04};
+  \node at (4, 0.9) {$\frac{4.16}{3} = \bad{1.39}$};
+  \node at (6.8, 0.9) {$\frac{4.16}{\ln 2 \cdot 12} = \good{0.50}$};
+  % tokenizer B
+  \node[anchor=east, font=\scriptsize] at (-0.2, 0) {tokenizer B};
+  \node[tok, fill=violet!20, anchor=west] (b1) at (0, 0) {unbeliev};
+  \node[tok, fill=violet!20, anchor=west] (b2) at (b1.east) {ably};
+  \node[loss] at (b1.south) {3.12};
+  \node[loss] at (b2.south) {1.04};
+  \node at (4, 0) {$\frac{4.16}{2} = \bad{2.08}$};
+  \node at (6.8, 0) {$\frac{4.16}{\ln 2 \cdot 12} = \good{0.50}$};
+  % note
+%  \node[font=\tiny, align=left, anchor=north west] at (-1.7, -0.6)
+%    {\textcolor{red!70!black}{red}: loss per token in nats (made-up numbers); both: 4.16 nats in total for 12 bytes
+%     $\Rightarrow$ BPB $= \frac{4.16}{\ln 2 \cdot 12} = 0.50$};
+\end{tikzpicture}
+\end{center}
+
+\vfill
+
+\end{frame}
+
+% ------------------------------------------------------------------------------
+
+\begin{frame}{BPB During Pretraining}
+
+\vfill
+
+\begin{itemize}
+  \item Validation BPB per domain, tracked over trillions of training tokens
+  \item Fast drop early, then slow and steady improvement
+  \item Models with different tokenizers fit on one plot
+  \item Why do domains level off at different values? \citebutton{Li et al. (2024) \cite{li2024teleflm}}{https://arxiv.org/abs/2404.16645}
+\end{itemize}
+
+\medskip
+
+
+\centering
+\includegraphics[width=0.7\textwidth]{figure/teleflm-bpb.png}
+
+\vfill
+
+\end{frame}
+
+
+
+\begin{frame}{BPB Tracks Downstream Performance}
+\vfill
+\begin{itemize}
+  \item Analysis of 31 open LMs (different sizes, tokenizers, data) and 12 benchmarks in knowledge, coding, and math
+  \item Average score is almost \textbf{linear} in BPB on fresh corpora matched to the area (e.g., GitHub code for coding) \citebutton{Huang et al. (2024) \cite{huang2024compression}}{https://arxiv.org/abs/2404.09937}
+\end{itemize}
+\medskip
+\centering
+ \includegraphics[width=0.9\textwidth]{figure/huang.png}
+\vfill
+\end{frame}
+
+\begin{frame}{Still (Very) Relevant Today!}
+\vfill
+\centering
+\includegraphics[width=\linewidth]{figure/openai.jpg}\\
+\url{https://openai.com/index/perplexity-and-intelligence/}
+\vfill
+\end{frame}
+
+
+
+\begin{frame}
+\vfill
+\medskip
+\medskip
+\centering\LARGE\bfseries How can we choose the pretraining data in a systematic way?
+\vfill
+\end{frame}
+
+
+
+
+% ------------------------------------------------------------------------------
+
+\section{Data Mixing}
+
+% ------------------------------------------------------------------------------
+
+
+
+%\begin{frame}{Overview}
+%
+%\vfill
+%
+%\begin{itemize}
+%  \item Standard practice: rank candidate datasets with small models, train the big model on the winner
+%  \item DataDecide: 25 data recipes $\times$ 14 sizes (4M--1B) $\times$ 3 seeds = 1{,}050 models
+%  \item Ranking at a single small scale (150M) picks the better recipe at 1B in $\approx 80\,\%$ of pairs; scaling-law fits did not beat this
+%  \item Continuous metrics (BPB) predict far better than accuracy at small scale \citebutton{Magnusson et al. (2025) \cite{magnusson2025datadecide}}{https://arxiv.org/abs/2504.11393}
+%\end{itemize}
+%
+%\vfill
+%
+%\begin{center}
+%\begin{tikzpicture}[font=\scriptsize]
+%  % bump chart: rank at 150M (left) vs. rank at 1B (right)
+%  \node[font=\scriptsize\bfseries] at (0, 2.75) {rank at 150M};
+%  \node[font=\scriptsize\bfseries] at (4, 2.75) {rank at 1B};
+%  \foreach \name/\l/\r/\col in {A/1/1/teal, B/2/3/blue, C/3/2/violet, D/4/4/olive, E/5/6/orange, F/6/5/gray}{
+%    \pgfmathsetmacro{\yl}{2.5 - 0.42 * \l}
+%    \pgfmathsetmacro{\yr}{2.5 - 0.42 * \r}
+%    \draw[\col!80!black, very thick] (0.35, \yl) -- (3.65, \yr);
+%    \node[circle, fill=\col!40, draw=\col!80!black, inner sep=1.5pt, font=\tiny] at (0, \yl) {\name};
+%    \node[circle, fill=\col!40, draw=\col!80!black, inner sep=1.5pt, font=\tiny] at (4, \yr) {\name};
+%  }
+%  \node[anchor=west, align=left, font=\tiny, text=gray!70!black] at (4.6, 1.2)
+%    {most pairwise orders survive,\\ some swap (B/C, E/F)\\[3pt] illustration, not real data};
+%\end{tikzpicture}
+%\end{center}
+%
+%\vfill
+%
+%\end{frame}
+
+% ------------------------------------------------------------------------------
+
+\begin{frame}{Data Curation Basics}
+
+\vfill
+
+\begin{itemize}
+  \item Web text dominates pretraining data
+  \item Most of the crawled data is thrown away
+  \item Olmo 3: 8T-token data pool split into 24 topics $\times$ 20 quality tiers $\rightarrow$ \textbf{units of mixing} \citebutton{OLMo Team (2025) \cite{olmo2025olmo3}}{https://arxiv.org/abs/2512.13961}
+\end{itemize}
+
+\medskip
+\medskip
+
+\centering
+\includegraphics[width=0.9\textwidth]{figure/olmo-data.png}
+
+\vfill
+
+\end{frame}
+
+
+\begin{frame}{Constructing Domains}
+
+\vfill
+
+\begin{itemize}
+  \item Web crawls have no domains
+  \item WebOrganizer: two taxonomies with \textbf{topic domains} and \textbf{format domains} \citebutton{Wettig et al.\ (2025) \cite{wettig2025organize}}{https://arxiv.org/abs/2502.10341}
+  \item Topic and format are nearly independent 
+\end{itemize}
+
+\medskip
+\medskip
+
+
+\centering
+\includegraphics{figure/wettig-domains.png}
+
+\vfill
+
+\end{frame}
+
+% ------------------------------------------------------------------------------
+
+\begin{frame}{The Data Mixing Problem}
+
+\vfill
+
+\begin{itemize}
+  \item Domains $1, \ldots, K$ with mixture weights $\vec w$ ($w_k \geq 0$, $\sum_k w_k = 1$)
+  \item Goal: find $\vec w^{*} = \arg\min_{\vec w} L_{\text{target}}\big(\theta^{*}(\vec w)\big)$, where $\theta^{*}(\vec w)$ is trained on mixture $\vec w$
+  \item Every evaluation of the objective is a \textbf{full pretraining run}!
+\end{itemize}
+
+\medskip
+\medskip
+
+\begin{center}
+\begin{tikzpicture}[font=\scriptsize]
+  \coordinate (W) at (0, 0);
+  \coordinate (C) at (4.2, 0);
+  \coordinate (M) at (2.1, 3.0);
+  \fill[gray!6] (W) -- (C) -- (M) -- cycle;
+  \draw[gray!70!black] (W) -- (C) -- (M) -- cycle;
+  \node[below left]  at (W) {web};
+  \node[below right] at (C) {code};
+  \node[above]       at (M) {math};
+  % random candidate mixtures, colored by (made-up) target loss
+  \pgfmathsetseed{11}
+  \foreach \i in {1,...,40}{
+    \pgfmathsetmacro{\ra}{rnd}
+    \pgfmathsetmacro{\rb}{rnd}
+    \pgfmathsetmacro{\fl}{(\ra + \rb > 1) ? 1 : 0}
+    \pgfmathsetmacro{\wc}{(\fl == 1) ? 1 - \ra : \ra}
+    \pgfmathsetmacro{\wm}{(\fl == 1) ? 1 - \rb : \rb}
+    \pgfmathsetmacro{\ww}{1 - \wc - \wm}
+    \pgfmathsetmacro{\loss}{min(100, 260 * ((\ww - 0.6)^2 + (\wc - 0.25)^2 + (\wm - 0.15)^2))}
+    \pgfmathsetmacro{\px}{4.2 * \wc + 2.1 * \wm}
+    \pgfmathsetmacro{\py}{3.0 * \wm}
+    \fill[orange!\loss!teal] (\px, \py) circle (1.6pt);
+  }
+  % natural distribution and optimum
+  \node[draw, fill=white, inner sep=1.5pt] at ({4.2 * 0.1 + 2.1 * 0.05}, {3.0 * 0.05}) {};
+  \node[star, star points=5, fill=red!70!black, inner sep=1.4pt] at ({4.2 * 0.25 + 2.1 * 0.15}, {3.0 * 0.15}) {};
+  % legend
+  \begin{scope}[xshift=5.4cm, yshift=0.6cm]
+    \node[anchor=south west, font=\tiny] at (-0.05, 1.82) {target loss};
+    \shade[left color=teal, right color=orange] (0, 1.6) rectangle (1.4, 1.8);
+    \node[anchor=north west, font=\tiny] at (-0.05, 1.58) {low};
+    \node[anchor=north east, font=\tiny] at (1.45, 1.58) {high};
+    \node[draw, fill=white, inner sep=1.5pt] at (0.1, 0.8) {};
+    \node[anchor=west, font=\tiny] at (0.25, 0.8) {natural distribution};
+    \node[star, star points=5, fill=red!70!black, inner sep=1.4pt] at (0.1, 0.35) {};
+    \node[anchor=west, font=\tiny] at (0.25, 0.35) {best mixture $\vec w^{*}$};
+    %\node[anchor=west, font=\tiny, text=gray!70!black] at (-0.05, -0.15) {illustration with $K = 3$};
+  \end{scope}
+\end{tikzpicture}
+\end{center}
+
+\vfill
+
+\end{frame}
+
+% ------------------------------------------------------------------------------
+
+\begin{frame}{Data Mixing in Practice}
+
+\vfill
+
+\begin{itemize}
+  \item Early recipes were \textbf{hand-tuned}: LLaMA repeated Wikipedia and books c.\ $2.2$--$2.5\times$, but web data only c.\ $1\times$ \citebutton{Touvron et al. (2023) \cite{touvron2023llama}}{https://arxiv.org/abs/2302.13971}
+  \item Today: \textbf{data-driven} mixing with small proxy models, plus mixing even \textbf{within} web data
+\end{itemize}
+
+\medskip
+\medskip
+\medskip
+\medskip
+
+
+
+\begin{center}
+\begin{tikzpicture}[font=\tiny]
+  \def\W{8.7}
+  % one color per category, shared by both bars:
+  % web teal, code gray, Wikipedia blue, books/PDFs violet, papers orange, Q&A olive, math red
+  % LLaMA (2023)
+  \node[anchor=east, font=\scriptsize] at (-0.1, 1.2) {LLaMA (2023)};
+  \def\x{0}
+  \foreach \v/\lab/\col in {67.0/CommonCrawl 67\,\%/teal!45, 15.0/C4 15\,\%/teal!25, 4.5/{}/gray!45,
+                            4.5/{}/blue!35, 4.5/{}/violet!30, 2.5/{}/orange!45, 2.0/{}/olive!40}{
+    \fill[\col, draw=white] (\x, 0.95) rectangle ({\x + \W * \v / 100}, 1.45);
+    \node at ({\x + \W * \v / 200}, 1.2) {\lab};
+    \pgfmathsetmacro{\x}{\x + \W * \v / 100}
+    \global\let\x\x
+  }
+  \node[anchor=north east, align=right] at (\W, 0.92) {GitHub, Wikipedia, Books 4.5\,\% each,\\ ArXiv 2.5\,\%, StackExchange 2\,\%};
+  % Dolma 3 Mix (Olmo 3, 2025)
+  \node[anchor=east, font=\scriptsize] at (-0.1, -0.2) {Olmo 3 (2025)};
+  \def\x{0}
+  \foreach \v/\lab/\col in {76.1/CommonCrawl 76.1\,\%/teal!45, 13.6/PDFs 13.6\,\%/violet!30,
+                            6.9/{}/gray!45, 2.6/{}/red!30, 0.86/{}/orange!45, 0.04/{}/blue!35}{
+    \fill[\col, draw=white] (\x, -0.45) rectangle ({\x + \W * \v / 100}, 0.05);
+    \node at ({\x + \W * \v / 200}, -0.2) {\lab};
+    \pgfmathsetmacro{\x}{\x + \W * \v / 100}
+    \global\let\x\x
+  }
+  \node[anchor=north east, align=right] at (\W, -0.48) {code 6.9\,\%, math 2.6\,\%,\\ arXiv 0.9\,\%, Wikipedia 0.04\,\%};
+  % mixing within web data
+  \draw[decorate, decoration={brace, amplitude=4pt, mirror}, thick] (0.05, -0.55) -- ({\W * 0.761 - 0.05}, -0.55)
+    node[midway, below=4pt, align=center] {itself mixed: 24 topics $\times$ 20 quality tiers};
+\end{tikzpicture}
+\end{center}
+
+\vfill
+
+\end{frame}
+
+% ------------------------------------------------------------------------------
+
+\begin{frame}{Mixing Methods}
+
+\vfill
+
+\begin{itemize}
+  \item \textbf{Online}: adapt $\vec w$ during training, based on per-domain losses
+  \item \textbf{Offline}: from many runs, learn a predictor $f(\vec w) \approx L_{\text{target}}\big(\theta^*(\vec w)\big)$, then pick $\vec w^* = \arg\min_{\vec w} f(\vec w)$
+  \item Both rely on small proxies: the best mixture for a small model should be good for a large one
+\end{itemize}
+
+\medskip
+\medskip
+
+
+\begin{center}
+\begin{tikzpicture}[
+    root/.style={stage, fill=gray!15, minimum width=2.6cm},
+    cat/.style={stage, minimum width=2.6cm},
+    leaf/.style={font=\scriptsize, align=center, text width=2.9cm},
+    edge/.style={gray!70!black, thick},
+  ]
+  \node[root] (r) at (4.0, 2.2) {\textbf{data mixing}};
+  \node[cat, fill=gray!8] (h) at (0.0, 1.0) {heuristic};
+  \node[cat, fill=cdpo]   (o) at (4.0, 1.0) {online};
+  \node[cat, fill=cpt]    (f) at (8.0, 1.0) {offline};
+  \foreach \c in {h, o, f}{ \draw[edge] (r.south) -- (\c.north); }
+  \node[leaf] at (0.0, -0.1) {natural proportions,\\ upweight ``quality'',\\ temperature sampling};
+  \node[leaf] at (4.0, -0.1) {DoReMi\\ Online Data Mixing (ODM)\\ Aioli};
+  \node[leaf] at (8.0, -0.1) {Data Mixing Laws\\ RegMix\\ Swarms (Olmo 3)};
+\end{tikzpicture}
+\end{center}
+
+\vfill
+
+\end{frame}
+
+% ------------------------------------------------------------------------------
+
+% ==============================================================================
+% Replacement for the DoReMi frame: two frames (objective + algorithm).
+% Uses \vec w for mixture weights (alpha in the paper) and Delta^K as on the
+% data-mixing-problem slide. Needs: \good, 'stage'/'flow' styles, cdpo/cpt colors.
+% ==============================================================================
+
+\begin{frame}{DoReMi: Minimax Objective}
+
+\vfill
+
+\begin{itemize}
+  \item A small \textbf{reference} model (default mixture weights) shows how well each domain \emph{can} be learned \citebutton{Xie et al. (2023) \cite{xie2023doremi}}{https://arxiv.org/abs/2305.10429}
+  \item \textbf{Excess loss} on domain $i$ measures how far a model $\theta$ lags behind the reference: $L_i(\theta) - L_i(\text{ref})$
+  \item We train a small \textbf{proxy} model $\theta$ and iteratively adapt $\vec w$:
+        {\setlength{\abovedisplayskip}{2pt}\setlength{\belowdisplayskip}{2pt}
+        \[ \min_{\theta} \; \max_{\vec w } \; \sum_{i=1}^{K} w_i \cdot \big[ L_i(\theta) - L_i(\text{ref}) \big] \]}
+  \item $\max_{\vec w}$: weight shifts to domains where the proxy lags most
+  \item $\min_\theta$: the proxy trains on that mix 
+\end{itemize}
+
+\medskip
+\medskip
+
+\begin{center}
+\begin{tikzpicture}[font=\scriptsize]
+  \def\s{0.75}  % cm per nat
+  \foreach \x/\dom/\r/\p/\verdict/\col in {
+      0.0/{news}/1.9/2.6/{learnable, not yet learned\\ $\Rightarrow$ \good{upweight}}/teal,
+      4/{noisy forum}/3.4/3.5/{hard for both (noise)\\ $\Rightarrow$ low weight}/gray,
+      7.5/{Wikipedia}/1.6/1.65/{already learned\\ $\Rightarrow$ low weight}/gray}{
+    \begin{scope}[xshift=\x cm]
+      \fill[gray!35] (0, 0) rectangle ++(0.5, {\s * \r / 2});
+      \fill[orange!50] (0.65, 0) rectangle ++(0.5, {\s * \p / 2});
+      \node[font=\tiny, anchor=south] at (0.25, {\s * \r / 2}) {\r};
+      \node[font=\tiny, anchor=south] at (0.9, {\s * \p / 2}) {\p};
+      \node[font=\tiny, anchor=north] at (0.25, 0) {ref};
+      \node[font=\tiny, anchor=north] at (0.9, 0) {proxy};
+      \node[font=\scriptsize\bfseries, anchor=south] at (0.57, 1.62) {\dom};
+      \pgfmathsetmacro{\ex}{\p - \r}
+      \node[anchor=west, align=left, font=\tiny] at (1.3, 0.6) {excess $= \pgfmathprintnumber[fixed, precision=2]{\ex}$\\[1pt] \verdict};
+    \end{scope}
+  }
+  %\node[font=\tiny, text=gray!70!black] at (5.0, -0.5) {per-domain loss in nats (made-up numbers)};
+\end{tikzpicture}
+\end{center}
+
+\vfill
+
+\end{frame}
+
+% ------------------------------------------------------------------------------
+
+\begin{frame}{DoReMi: Algorithm}
+
+\vfill
+
+\begin{itemize}
+  \item \textbf{Step 1}: train reference model (280M) on default mixture weights
+  \item \textbf{Step 2}: train proxy model (280M), at every training step:
+  \begin{itemize}
+    \item Compute excess loss $\lambda_i$ of each domain in batch
+    \item $w_i \leftarrow w_i \cdot e^{\eta \lambda_i}$, renormalize: lagging domains gain weight
+    \item Gradient step on the weighted loss $\sum_i w_i L_i(\theta)$
+  \end{itemize}
+  \item \textbf{Step 3}: average $\vec w$ over all steps, train the large model (8B) on $\bar{\vec w}$
+  \item The Pile: $+6.5$ points average few-shot accuracy, baseline accuracy reached $2.6\times$ faster \citebutton{Xie et al. (2023) \cite{xie2023doremi}}{https://arxiv.org/abs/2305.10429}
+\end{itemize}
+
+\medskip
+\medskip
+
+
+\begin{center}
+\begin{tikzpicture}[
+    box/.style={stage, minimum width=2.2cm, minimum height=0.9cm, text width=2.1cm},
+  ]
+  \node[box, fill=gray!12] (ref) at (0, 0)   {\textbf{1} reference\\ 280M};
+  \node[box, fill=cdpo]    (pr)  at (2.75, 0) {\textbf{2} proxy, 280M\\ $\vec w$ updated every step};
+  \node[box, fill=cpt, minimum width=2.4cm, text width=2.3cm] (lg) at (8.3, 0) {\textbf{3} large model\\ 8B, trained on $\bar{\vec w}$};
+  \draw[flow] (ref) -- (pr);
+  \begin{scope}[xshift=4.65cm, yshift=-0.45cm]
+    \foreach \i/\h in {0/0.55, 1/0.25, 2/0.8, 3/0.35, 4/0.15, 5/0.6}{
+      \fill[orange!55] ({\i * 0.22}, 0) rectangle ++(0.16, \h);
+    }
+    \draw[gray] (-0.05, 0) -- (1.3, 0);
+    \node[font=\tiny, anchor=north] at (0.62, -0.02) {averaged $\bar{\vec w}$};
+  \end{scope}
+  \draw[flow] (pr) -- (4.55, 0);
+  \draw[flow] (6.05, 0) -- (lg);
+\end{tikzpicture}
+\end{center}
+
+\vfill
+
+\end{frame}
+
+% ------------------------------------------------------------------------------
+
+
+% ------------------------------------------------------------------------------
+
+% ==============================================================================
+% RegMix frames in the lecture's notation: mixture weights \vec w in \Delta^K,
+% trained model \theta^*(\vec w), predictor f(\vec w), chosen mixture \vec w^*.
+% Needs: 'stage'/'flow'/'note' styles, cdpo/cpt/cmid colors, \paperfigure.
+% ==============================================================================
+
+\begin{frame}{RegMix: Data Mixture as Regression}
+
+\vfill
+
+\begin{itemize}
+  \item Offline method: fit a predictor $f(\vec w) \approx L_{\text{target}}\big(\theta^*(\vec w)\big)$ by \textbf{regression} on many small runs \citebutton{Liu et al. (2025) \cite{liu2025regmix}}{https://arxiv.org/abs/2407.01492}
+  \item Training data for $f$: pairs $\big(\vec w_n,\, L_{\text{target}}(\theta^*(\vec w_n))\big)$ from tiny proxy models, where $L_{\text{target}}$ is validation loss on a chosen domain 
+  \item Assumption of \textbf{rank invariance}: if $\vec w$ beats $\vec w'$ for small models, it also does for large ones
+\end{itemize}
+
+\medskip
+
+\begin{center}
+\includegraphics[width=0.65\textwidth]{figure/regmix.png}
+\end{center}
+
+\vfill
+
+\end{frame}
+
+% ------------------------------------------------------------------------------
+
+\begin{frame}{RegMix: Results}
+
+\vfill
+
+\begin{itemize}
+  \item $f$ ranks unseen $\vec w$ for 1B models correctly: Spearman $\rho \approx 0.97$
+  \item $\vec w^*$ beats all 64 trained 1B candidates and human mixtures up to 7B / 100B tokens; matches DoReMi at $\approx 10\,\%$ of the compute
+  \item More proxy models help more than more tokens per proxy
+\end{itemize}
+
+\medskip
+\medskip
+
+\begin{center}
+\includegraphics[width=0.75\textwidth]{figure/regmix-results.png}
+\end{center}
+
+\vfill
+
+\end{frame}
+
+% ------------------------------------------------------------------------------
+
+
+
+% ------------------------------------------------------------------------------
+
+\begin{frame}{Domains and Downstream Performance}
+
+\vfill
+
+\begin{itemize}
+  \item RegMix targeting MMLU and HellaSwag \citebutton{Wettig et al. (2025) \cite{wettig2025organize}}{https://arxiv.org/abs/2502.10341}
+  \item MMLU wants \emph{Science \& Tech}, HellaSwag wants \emph{Tutorials}
+\end{itemize}
+
+\medskip
+
+
+
+\begin{center}
+\includegraphics[width=\textwidth]{figure/wettig-results.png}
+\end{center}
+
+\vfill
+
+\end{frame}
+
+
+
+% ------------------------------------------------------------------------------
+
+\begin{frame}
+\vfill
+\medskip
+\medskip
+\centering\LARGE\bfseries What about scaling laws?
+\vfill
+\end{frame}
+
+% ------------------------------------------------------------------------------
+
+\begin{frame}{DataDecide: Scaling Laws vs.\ Small Runs}
+
+\vfill
+
+\begin{itemize}
+  \item 25 data recipes $\times$ 14 model sizes (4M--1B) $\times$ 3 seeds = 1{,}050 models \citebutton{Magnusson et al. (2025) \cite{magnusson2025datadecide}}{https://arxiv.org/abs/2504.11393}
+  \item Simple baseline: rank recipes at \textbf{one small scale} (150M) $\rightarrow$ picks the better recipe at 1B in c.\ $80\,\%$ of pairs
+  \item No scaling-law method beat this baseline at same compute (why?)
+\end{itemize}
+
+\medskip
+
+\centering
+\includegraphics[width=0.6\linewidth]{figure/datadecide.png}
+
+\vfill
+
+\end{frame}
+
+
+
+
+% ------------------------------------------------------------------------------
+
+
+
+% ------------------------------------------------------------------------------
+
+
+
+% ------------------------------------------------------------------------------
+
+\section{Prepretraining and Midtraining}
+
+% ------------------------------------------------------------------------------
+
+\begin{frame}{Pretraining as a Curriculum}
+
+\vfill
+
+\begin{itemize}
+  \item Pretraining is no longer homogeneous run, but sequence of stages
+  \item Data and learning rate change together: the best data comes at the end, when the LR is decayed
+  \item Each stage can be developed with cheap experiments of its own
+\end{itemize}
+
+\medskip
+\medskip
+
+\begin{center}
+\begin{tikzpicture}[font=\scriptsize]
+  % stage blocks (not to scale)
+  \fill[cpre] (0, 0) rectangle (0.9, 0.55);   \node[align=center, font=\tiny] at (0.45, 0.275) {pre-\\pre};
+  \fill[cpt]  (0.9, 0) rectangle (6.6, 0.55); \node at (3.75, 0.275) {pretraining (web-scale)};
+  \fill[cmid] (6.6, 0) rectangle (8.6, 0.55); \node[align=center, font=\tiny] at (7.6, 0.275) {midtraining /\\ annealing};
+  \fill[clc]  (8.6, 0) rectangle (10.2, 0.55); \node[align=center, font=\tiny] at (9.4, 0.275) {long\\ context};
+  % LR curve
+  \draw[gray!50] (0, 0.8) -- (10.2, 0.8);
+  \draw[very thick, black!75] (0, 0.8) -- (0.9, 0.85) -- (1.15, 2.1) -- (6.6, 2.1) -- (8.6, 0.9) -- (8.7, 1.2) -- (10.2, 0.85);
+  \node[anchor=west, font=\tiny] at (1.2, 2.25) {learning rate};
+  % data properties
+  \shade[left color=gray!10, right color=orange!60] (0.9, -0.35) rectangle (10.2, -0.2);
+  \node[anchor=east, font=\tiny] at (0.85, -0.275) {data quality};
+  \node[anchor=north west, font=\tiny, text=gray!70!black] at (0.0, -0.45) {formal / procedural data};
+  \node[anchor=north, font=\tiny, text=gray!70!black] at (3.75, -0.45) {trillions of mostly natural tokens};
+  \node[anchor=north east, font=\tiny, text=gray!70!black, align=right] at (10.2, -0.45) {curated, synthetic,\\ task-like, long documents};
+  % \node[note, anchor=south east] at (10.2, 2.2) {not to scale};
+\end{tikzpicture}
+\end{center}
+
+\vfill
+
+\end{frame}
+
+% ------------------------------------------------------------------------------
+
+\begin{frame}{Prepretraining on Formal Languages}
+
+\vfill
+
+\begin{itemize}
+  \item Before actual pretraining on natural language, train model on a \textbf{formal language} \citebutton{Papadimitriou \& Jurafsky (2020) \cite{papadimitriou2020learning}}{https://arxiv.org/abs/2004.14601}
+  \item Hypothesis: it helps if the language has natural-language-like \textbf{hierarchical dependencies}
+  \item Example: $k$-Shuffle Dyck \citebutton{Hu et al. (2025) \cite{hu2025circuits}}{https://arxiv.org/abs/2502.19249}
+\end{itemize}
+
+\medskip
+
+\begin{center}
+\includegraphics[width=0.8\textwidth]{figure/hu.png}
+\end{center}
+
+\vfill
+
+\end{frame}
+
+% ------------------------------------------------------------------------------
+
+\begin{frame}{Prepretraining on Synthetic Data}
+
+\vfill
+
+\begin{itemize}
+  \item \textbf{Neural cellular automata}: 164M synthetic tokens give up to $6\,\%$ better LM loss and $1.6\times$ faster convergence, beating 1.6B natural-language tokens \citebutton{Lee et al. (2026) \cite{lee2026nca}}{https://arxiv.org/abs/2603.10055}
+  \item Open question: do the gains persist at frontier scale?
+\end{itemize}
+
+\medskip
+\medskip
+\medskip
+
+
+\centering
+\includegraphics[width=0.9\textwidth]{figure/cellular.png}
+
+\vfill
+
+\end{frame}
+
+% ------------------------------------------------------------------------------
+
+\begin{frame}{Learning-Rate Schedules}
+
+\vfill
+
+\begin{itemize}
+  \item \textbf{Cosine}: the decay is tied to a fixed horizon, so training longer means starting over
+  \item \textbf{Warmup-stable-decay (WSD)}: constant learning rate, then a short decay ($\approx 10$--$20\,\%$) at the end \citebutton{Hu et al. (2024) \cite{hu2024minicpm}}{https://arxiv.org/abs/2404.06395}
+  \item The loss drops sharply during the decay (\textbf{cooldown})
+  \item Decays can \textbf{branch off}: many training lengths \citebutton{Hägele et al. (2024) \cite{hagele2024scaling}}{https://arxiv.org/abs/2405.18392}
+\end{itemize}
+
+\medskip
+
+
+\begin{center}
+\begin{tikzpicture}
+  \begin{axis}[lec, width=5.6cm, height=3.7cm, xmin=0, xmax=100, ymin=0, ymax=1.1,
+      xlabel={training steps}, ylabel={learning rate}, xtick={0,50,75,100}, ytick={0,1},
+      legend style={at={(0.02,0.02)}, anchor=south west},
+    ]
+    \addplot[gray, domain=0:100, samples=50] {0.1 + 0.45 * (1 + cos(180 * x / 100))};
+    \addplot[teal!70!black] coordinates {(0,1) (80,1) (100,0)};
+    \addplot[teal!70!black, dashed, forget plot] coordinates {(40,1) (50,0)};
+    \addplot[teal!70!black, dashed, forget plot] coordinates {(60,1) (75,0)};
+    \legend{cosine, WSD}
+  \end{axis}
+  \begin{axis}[lec, xshift=6.0cm, width=5.6cm, height=3.7cm, xmin=5, xmax=100, ymin=2.1, ymax=3.0,
+      xlabel={training steps}, ylabel={loss}, xtick={0,50,75,100}, yticklabels={},
+    ]
+    \addplot[gray, domain=5:100, samples=60]
+      {2 + 2.2 * (0.55 * x + 0.45 * 100 / pi * sin(180 * x / 100) + 1)^(-0.55) + 0.35 * (0.1 + 0.45 * (1 + cos(180 * x / 100)))};
+    \addplot[teal!70!black, domain=5:80, samples=40] {2 + 2.2 * (x + 1)^(-0.55) + 0.35};
+    \addplot[teal!70!black, domain=80:100, samples=20] {2 + 2.2 * (x - (x - 80)^2 / 40 + 1)^(-0.55) + 0.35 * (1 - (x - 80) / 20)};
+    \addplot[teal!70!black, dashed, domain=40:50, samples=15] {2 + 2.2 * (x - (x - 40)^2 / 20 + 1)^(-0.55) + 0.35 * (1 - (x - 40) / 10)};
+    \addplot[teal!70!black, dashed, domain=60:75, samples=15] {2 + 2.2 * (x - (x - 60)^2 / 30 + 1)^(-0.55) + 0.35 * (1 - (x - 60) / 15)};
+  \end{axis}
+\end{tikzpicture}
+\end{center}
+
+\vfill
+
+\end{frame}
+
+% ------------------------------------------------------------------------------
+
+\begin{frame}{Why Does the Decay Help?}
+
+\vfill
+
+\begin{itemize}
+  \item Picture the loss landscape as a \textbf{river valley}: steep hillsides, slowly descending river floor
+  \item High LR: fast progress along the river, but bouncing between the hillsides keeps the loss high
+  \item Decay: the iterate settles onto the river floor and the progress becomes visible
+  \item Practical consequence: compare checkpoints only \textbf{after} a (short) decay \citebutton{Wen et al. (2025) \cite{wen2025understanding}}{https://arxiv.org/abs/2410.05192}
+\end{itemize}
+
+\medskip
+\medskip
+
+
+\begin{center}
+\begin{tikzpicture}[font=\scriptsize]
+  % hillside contours (top view), river in the middle
+  \foreach \o/\op in {-1.0/30, -0.6/50, 0.6/50, 1.0/30}{
+    \draw[gray!\op, thick, domain=0:9.6, samples=60] plot (\x, {0.25 * sin(deg(0.7 * \x)) + \o});
+  }
+  \draw[blue!60, line width=2.2pt, domain=0:9.6, samples=60] plot (\x, {0.25 * sin(deg(0.7 * \x))});
+  % iterates: zigzag with high LR, then settle
+  \def\pts{0.3/0.45, 0.9/-0.45, 1.5/0.45, 2.1/-0.45, 2.7/0.45, 3.3/-0.45, 3.9/0.45, 4.5/-0.45, 5.1/0.45, 5.7/-0.45, 6.3/0.45, 6.9/-0.45, 7.4/0.28, 7.8/-0.15, 8.2/0.07, 8.6/-0.02, 9.0/0.0}
+  \draw[orange!80!black, thick] (0.3, {0.25 * sin(deg(0.21)) + 0.45})
+    \foreach \x/\o in \pts { -- (\x, {0.25 * sin(deg(0.7 * \x)) + \o}) };
+  \foreach \x/\o in \pts { \fill[orange!80!black] (\x, {0.25 * sin(deg(0.7 * \x)) + \o}) circle (1.3pt); }
+  % annotations
+  \node[anchor=south, align=center, font=\tiny] at (3.6, 1.15) {high LR: progress along the river,\\ bouncing between hillsides};
+  \node[anchor=south, align=center, font=\tiny] at (8.3, 1.15) {decay: settle onto\\ the river floor};
+  \draw[->, >=stealth, gray!70!black] (0.0, -1.35) -- (9.6, -1.35) node[midway, below, font=\tiny] {direction of slowly decreasing loss};
+  \node[blue!60!black, font=\tiny, anchor=west] at (9.65, 0.25 * 0.0) {river};
+\end{tikzpicture}
+\end{center}
+
+\vfill
+
+\end{frame}
+
+% ------------------------------------------------------------------------------
+
+\begin{frame}{Annealing as a Data Probe}
+
+\vfill
+
+\begin{itemize}
+  \item Llama 3: anneal a 50\,\%-trained 8B model to LR 0 on 40B tokens with 30\,\% new data + 70\,\% default mix \citebutton{Grattafiori et al. (2024) \cite{grattafiori2024llama3}}{https://arxiv.org/abs/2407.21783}
+  \item Much cheaper than scaling-law experiments for every dataset
+  \item Olmo 3 \textbf{microanneals}: 5B candidate + 5B web tokens vs.\ a 10B web-only anneal \citebutton{OLMo Team (2025) \cite{olmo2025olmo3}}{https://arxiv.org/abs/2512.13961}
+\end{itemize}
+
+\medskip
+\medskip
+
+
+\begin{center}
+\begin{tikzpicture}[font=\scriptsize]
+  % --- column headers ------------------------------------------------------------
+  \node[font=\tiny\bfseries, align=center] at (3.1, 1.6)  {data during the anneal};
+  \node[font=\tiny\bfseries, align=center] at (5.25, 1.6) {learning rate};
+  \node[font=\tiny\bfseries, align=center] at (7.6, 1.6)  {eval afterwards};
+  % --- shared starting point -------------------------------------------------------
+  \node[stage, fill=cpt, text width=1.8cm, minimum height=1.0cm] (ck) at (0, 0)
+    {checkpoint of\\ main run\\ (50\,\% trained)};
+  % --- three branches: identical LR decay, different data -------------------------
+  \foreach \y/\cand/\col/\res/\lab in {0.85/{}/gray/0.9/{baseline},
+                                       0/{cand.\ A}/blue/1.35/{+ candidate A},
+                                       -0.85/{cand.\ B}/orange/2.0/{+ candidate B}}{
+    % data mix bar: 70 % default + 30 % candidate (baseline: 100 % default)
+    \ifx\cand\empty
+      \fill[gray!35] (1.9, {\y - 0.17}) rectangle (4.3, {\y + 0.17});
+      \node[font=\tiny] at (3.1, \y) {default mix 100\,\%};
+    \else
+      \fill[gray!35] (1.9, {\y - 0.17}) rectangle (3.58, {\y + 0.17});
+      \fill[\col!45] (3.58, {\y - 0.17}) rectangle (4.3, {\y + 0.17});
+      \node[font=\tiny] at (2.74, \y) {default 70\,\%};
+      \node[font=\tiny] at (3.94, \y) {\cand};
+    \fi
+    \draw[->, >=stealth, gray!70!black] (ck.east) -- (1.85, \y);
+    % identical LR decay
+    \draw[thick, gray!70!black] (4.7, {\y + 0.2}) -- (5.8, {\y - 0.2});
+    \draw[->, >=stealth, gray!50] (4.35, \y) -- (4.62, \y);
+    \draw[->, >=stealth, gray!50] (5.88, \y) -- (6.15, \y);
+    % eval result
+    \fill[\col!45] (6.25, {\y - 0.15}) rectangle ({6.25 + \res}, {\y + 0.15});
+    \node[font=\tiny, anchor=west] at ({6.3 + \res}, \y) {\lab};
+  }
+  % \node[note, anchor=north] at (5.25, -1.2) {same checkpoint, same LR decay; only the data differs $\Rightarrow$ score difference = value of the data (illustration)};
+\end{tikzpicture}
+\end{center}
+
+\vfill
+
+\end{frame}
+
+% ------------------------------------------------------------------------------
+
+\begin{frame}{Midtraining Basics}
+
+\vfill
+
+\begin{itemize}
+  \item \textbf{Midtraining}: continued pretraining on a smaller, curated, capability-targeted mix, typically while annealing the LR
+  \item Olmo 3 Dolmino Mix: 100B tokens, keeps high-quality web and PDF data to avoid sharp distribution shift
+  \item New: synthetic math, code and QA, instruction data, \textbf{thinking traces} \citebutton{OLMo Team (2025) \cite{olmo2025olmo3}}{https://arxiv.org/abs/2512.13961}
+\end{itemize}
+
+\medskip
+\medskip
+
+
+\begin{center}
+\begin{tikzpicture}[font=\tiny]
+  \def\W{10.4}
+  \def\x{0}
+  \foreach \v/\lab/\col in {32.4/{web + PDFs (HQ)\\32\,\%}/teal!40, 20.0/{code\\20\,\%}/gray!40,
+                            19.2/{math (synth.)\\19\,\%}/orange!45, 13.9/{QA (synth.)\\14\,\%}/blue!30,
+                            8.3/{thinking\\ traces 8\,\%}/violet!35, 6.1/{instr.\\ 6\,\%}/olive!40}{
+    \fill[\col, draw=white, line width=1pt] (\x, 0) rectangle ({\x + \W * \v / 100}, 0.9);
+    \node[align=center] at ({\x + \W * \v / 200}, 0.45) {\lab};
+    \pgfmathsetmacro{\x}{\x + \W * \v / 100}
+    \global\let\x\x
+  }
+  \draw[decorate, decoration={brace, amplitude=4pt, mirror}, thick] (0, -0.1) -- ({\W * 0.324}, -0.1)
+    node[midway, below=4pt, align=center] {Common Crawl top 10\,\%, STEM crawl,\\ science PDFs};
+  \draw[decorate, decoration={brace, amplitude=4pt, mirror}, thick] ({\W * 0.324 + 0.05}, -0.1) -- (\W, -0.1)
+    node[midway, below=4pt, align=center] {mostly synthetic or rewritten data,\\ e.g., rewritten math web pages, Reddit $\rightarrow$ flashcards};
+\end{tikzpicture}
+\end{center}
+
+\vfill
+
+\end{frame}
+
+% ------------------------------------------------------------------------------
+
+\begin{frame}{Midtraining: Lessons from Olmo 3}
+
+\vfill
+
+\begin{itemize}
+  \item Real \textbf{trade-offs} between capabilities: no mix is best at everything
+  \item Instruction and thinking data improve the \emph{base} model already (average 48.8 $\rightarrow$ 50.7)
+  \item \textbf{Souping} (i.e., averaging) of independent midtraining runs helps further \citebutton{OLMo Team (2025) \cite{olmo2025olmo3}}{https://arxiv.org/abs/2512.13961}
+\end{itemize}
+
+\medskip
+\medskip
+
+\begin{center}
+\begin{tikzpicture}
+  \begin{axis}[lec, ybar, width=9.2cm, height=4.0cm, bar width=6pt,
+      ymin=0, ymax=85,
+      symbolic x coords={MC STEM, MC Non-STEM, GenQA, Math, Code},
+      xtick=data, x tick label style={font=\tiny},
+      ylabel={OlmoBaseEval score},
+      enlarge x limits=0.13,
+      legend style={at={(0.5,1.04)}, anchor=south, legend columns=3},
+    ]
+    \addplot[fill=blue!30, draw=blue!60!black] coordinates {(MC STEM,66.3) (MC Non-STEM,78.1) (GenQA,72.5) (Math,27.5) (Code,11.9)};
+    \addplot[fill=orange!45, draw=orange!70!black] coordinates {(MC STEM,62.5) (MC Non-STEM,69.6) (GenQA,65.9) (Math,60.8) (Code,35.6)};
+    \addplot[fill=teal!45, draw=teal!60!black] coordinates {(MC STEM,66.4) (MC Non-STEM,77.4) (GenQA,73.1) (Math,57.3) (Code,31.2)};
+    \legend{GenQA-heavy mix, math--code--thinking mix, final mix}
+  \end{axis}
+\end{tikzpicture}
+
+\end{center}
+
+\vfill
+
+\end{frame}
+
+% ------------------------------------------------------------------------------
+
+\begin{frame}{Midtraining Prepares for PostTraining}
+
+\vfill
+
+\begin{itemize}
+  \item RL directly on a base model works well for Qwen2.5 but barely for Llama-3.2. Why?
+  \item OctoThinker: midtraining of Llama \citebutton{Wang et al. (2025) \cite{wang2025octothinker}}{https://arxiv.org/abs/2506.20512}
+  \item After midtraining, RL brings Llama on par with Qwen
+\end{itemize}
+
+\medskip
+\medskip
+
+\begin{center}
+\includegraphics[width=0.9\textwidth]{figure/octothinker.png}
+\end{center}
+
+\vfill
+
+\end{frame}
+
+% ------------------------------------------------------------------------------
+
+\begin{frame}{Merging and Long Context}
+
+\vfill
+
+\begin{itemize}
+  \item \textbf{Merging}: average the weights of several anneals or checkpoints, e.g., Olmo 2/3 midtraining runs \citebutton{Wortsman et al. (2022) \cite{wortsman2022soups}}{https://arxiv.org/abs/2203.05482}
+  \item \textbf{Long-context extension} as the last base stage: Olmo 3 goes from 8K to 65K tokens with 50--100B tokens of long documents (science PDFs) + midtraining data
+  \item Llama 3: 8K $\rightarrow$ 128K in six stages ($\approx 800$B tokens)
+\end{itemize}
+
+\medskip
+\medskip
+
+
+\begin{center}
+\begin{tikzpicture}[font=\scriptsize]
+  % soup
+  \node[stage, fill=cpt] (base) at (0, 0) {pretrained\\ checkpoint};
+  \foreach \i/\y/\s in {1/0.85/seed 1, 2/0/seed 2, 3/-0.85/seed 3}{
+    \node[stage, fill=cmid, minimum width=1.3cm] (m\i) at (2.4, \y) {anneal, \s};
+    \draw[flow] (base.east) -- (m\i.west);
+  }
+  \node[stage, fill=cmid!60!teal, minimum width=1.4cm] (soup) at (4.6, 0) {average\\ $\frac{1}{3}\sum_i \theta_i$};
+  \foreach \i in {1,2,3}{ \draw[flow] (m\i.east) -- (soup.west); }
+  % context staircase (Olmo 3)
+\end{tikzpicture}
+\end{center}
+
+\vfill
+
+\end{frame}
+
+% ------------------------------------------------------------------------------
+
+
+
+% ------------------------------------------------------------------------------
+
+\begin{frame}[allowframebreaks,noframenumbering,plain]{References}
+\vfill
+        \tiny
+        \bibliographystyle{plain} %apalike
+        \bibliography{refs-pretrain}
+\vfill
+\end{frame}
+
+\endlecture
+\end{document}
